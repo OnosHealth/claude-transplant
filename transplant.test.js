@@ -3,14 +3,15 @@ import childProcess, { execFile, spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import fsSync, { appendFileSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import fs, { appendFile, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, stat, symlink, unlink, writeFile } from 'node:fs/promises'
+import fs, { appendFile, lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, stat, symlink, unlink, utimes, writeFile } from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
+import { rebaseSidebarPlan, bundleSidebarRuntime, automaticSectionPlan, openSidebarStore, encodeSidebarString, decodeSidebarString, sectionSnapshot, sectionPlan, applySectionPlan, sectionBackupScript, sectionRestoreScript, sectionsCommand, accounts, cloudClient, conversation, conversationMatch, executeMove, finishHeld, finishPending, finishWorkflow, idleTimeouts, inventory, keepLocal, layout, learnDesktopLogin, memoryBudget, menubarHeapMiB, move, normalize, parseProcesses, pendingPresentation, readReceipt, receiptSummary, restartPlan, semantic, signedIn, step, sweep, undo, verifyPlaced, withDesktopRestart, writeNew } from './transplant.js'
+import { scan, TORN_RECORD_LIMIT, transcriptRecords } from './transplant.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const fixtureCommand = run => (file, ...args) => {
@@ -684,6 +685,41 @@ test('placed verification ignores activity and bridge registration but records t
   assert.equal((await verifyPlaced(h.paths)).changed[0].found, changed.changed[0].found)
 })
 
+test('the next move quietly saves metadata evidence before superseding the receipt', async () => {
+  const h = await home()
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  const all = await accounts(h.paths, []), from = all.find(row => row.account === h.acct.P), to = all.find(row => row.account === h.acct.T)
+  const moved = await executeMove([from], to, h.paths, { processes: [] })
+  assert.equal(moved.ok, true)
+  const row = moved.receipt.sessions[0], record = { ...JSON.parse(await readFile(row.record)), title: 'Renamed session', isArchived: true, isStarred: true }
+  await writeFile(row.record, JSON.stringify(record))
+  const current = await accounts(h.paths, []), reports = []
+  const next = await executeMove([current.find(account => account.account === h.acct.T)], current.find(account => account.account === h.acct.Z), h.paths, { processes: [], report: stage => reports.push(stage) })
+  assert.equal(next.ok, true)
+  assert.notEqual(next.file, moved.file)
+  assert.equal(reports.includes('changed'), false)
+  const drift = (await readReceipt(moved.file)).metadataDrift
+  assert.equal(drift.length, 1)
+  assert.deepEqual(drift[0].fields, ['title', 'isArchived', 'isStarred'])
+  assert.deepEqual(JSON.parse(await readFile(drift[0].placed)), row.recordSnapshot)
+  assert.deepEqual(JSON.parse(await readFile(drift[0].found)), record)
+  await writeFile(next.receipt.sessions[0].record, '{')
+  await h.write(id(2), [entry('user', 2, null, id(2))])
+  await h.record('P', id(2), rehomeRecord())
+  const later = await accounts(h.paths, []), warnings = []
+  const third = await executeMove([later.find(account => account.account === h.acct.P)], later.find(account => account.account === h.acct.T), h.paths, {
+    processes: [], report: (stage, text) => { if (stage === 'changed') warnings.push(text) }
+  })
+  assert.equal(third.ok, true)
+  assert.deepEqual(warnings, ['1 moved session record cannot be read. Evidence saved with the receipt.'])
+  const unavailable = (await readReceipt(next.file)).metadataDrift
+  assert.equal(unavailable.length, 1)
+  assert.deepEqual(unavailable[0].fields, ['record unavailable'])
+  assert.deepEqual(JSON.parse(await readFile(unavailable[0].placed)), next.receipt.sessions[0].recordSnapshot)
+  assert.equal(await readFile(unavailable[0].found, 'utf8'), '{')
+})
+
 test('automatic retries never request a restart and leave held workers alone', async () => {
   const h = await home()
   await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
@@ -737,6 +773,106 @@ function fork(entries, sourceId, targetId, title) {
   moved.push({ type: 'custom-title', sessionId: targetId, customTitle: title, uuid: randomUUID(), timestamp: new Date().toISOString() })
   return moved
 }
+
+const parsedTranscript = text => {
+  const entries = [], ends = [], rejected = []
+  const records = transcriptRecords((entry, end) => { entries.push(entry); ends.push(end) }, text => rejected.push(text))
+  text.split('\n').forEach((line, index) => records.write(line, index))
+  records.end()
+  return { entries, ends, rejected, invalid: rejected.length }
+}
+
+test('transcriptRecords rejoins torn records at EOF with either separator and final newline', () => {
+  for (const separator of ['\u2028', '\u2029']) for (const ending of ['', '\n']) {
+    const entries = [
+      { type: 'user', text: ['first ', ' second ', ' third'].join(separator) },
+      { type: 'assistant', text: ['one', 'two', 'three', 'four', 'five'].join(separator) }
+    ]
+    const original = entries.map(row => JSON.stringify(row)).join('\n') + ending
+    assert.deepEqual(parsedTranscript(original).entries, entries)
+    const parsed = parsedTranscript(original.replaceAll(separator, '\n'))
+    assert.equal(parsed.invalid, 0)
+    assert.deepEqual(parsed.entries, entries.map(row => ({ ...row, text: row.text.replaceAll(separator, '\u2028') })))
+    assert.deepEqual(parsed.ends, [2, 7])
+    assert.deepEqual(parsedTranscript(parsed.entries.map(row => JSON.stringify(row)).join('\n')).entries, parsed.entries)
+  }
+})
+
+test('transcriptRecords preserves scalar, empty object, array, blank and escaped string fragments', () => {
+  const entry = { text: ['  first ', '42', 'true', 'null', '{}', '[]', '[1,2]', '', ' \t ', 'quotes " and slash \\', 'last  '].join('\u2028') }
+  const torn = JSON.stringify(entry).replaceAll('\u2028', '\n')
+  for (const text of [torn, torn.replaceAll('\n', '\r\n')]) {
+    const parsed = parsedTranscript(`\n \t\n${text}\n\n`)
+    assert.equal(parsed.invalid, 0)
+    assert.deepEqual(parsed.entries, [entry])
+  }
+  const values = [42, true, null, {}, [], [1, 2]]
+  assert.deepEqual(parsedTranscript(values.map(value => JSON.stringify(value)).join('\n')).entries, values)
+})
+
+test('transcriptRecords retries at the next physical line and stops at real records', () => {
+  const entry = { type: 'user', text: 'one\u2028two\u2028three' }
+  const torn = JSON.stringify(entry).replaceAll('\u2028', '\n'), broken = '{"type":"user","uuid":"broken'
+  for (const text of [`${broken}\n${torn}`, `${torn}\n${broken}`]) {
+    const parsed = parsedTranscript(text)
+    assert.equal(parsed.invalid, 1)
+    assert.deepEqual(parsed.entries, [entry])
+    assert.deepEqual(parsed.rejected, [broken])
+  }
+  const real = { type: 'assistant', text: 'real record' }
+  const parsed = parsedTranscript(`${broken}\n\n${JSON.stringify(real)}\ntail"}\n${torn}`)
+  assert.equal(parsed.invalid, 2)
+  assert.deepEqual(parsed.entries, [real, entry])
+  for (const text of ['', '\n \n', '{}', '42']) assert.equal(parsedTranscript(text).invalid, 0)
+  assert.equal(parsedTranscript('{broken}\n\nnot json\n{"unfinished":"\nfragment\n').invalid, 4)
+})
+
+test('transcriptRecords rejoins several MiB and thousands of pieces within its limits', () => {
+  const entry = { text: Array.from({ length: 5000 }, () => '🙂'.repeat(256)).join('\u2028') }
+  const text = JSON.stringify(entry)
+  assert.ok(Buffer.byteLength(text) > 4 * 1024 * 1024)
+  const parsed = parsedTranscript(text.replaceAll('\u2028', '\n'))
+  assert.equal(parsed.invalid, 0)
+  assert.deepEqual(parsed.entries, [entry])
+})
+
+test('transcriptRecords caps pieces and UTF-8 joined bytes and continues with later records', () => {
+  const later = { text: 'later\u2028torn\u2028record' }, tail = JSON.stringify(later).replaceAll('\u2028', '\n')
+  const atPieces = { text: Array(TORN_RECORD_LIMIT.pieces).fill('').join('\u2028') }
+  assert.deepEqual(parsedTranscript(JSON.stringify(atPieces).replaceAll('\u2028', '\n')).entries, [atPieces])
+  const overPieces = JSON.stringify({ text: atPieces.text + '\u2028' }).replaceAll('\u2028', '\n')
+  const pieces = parsedTranscript(`${overPieces}\n${tail}`)
+  assert.equal(pieces.invalid, 2)
+  assert.deepEqual(pieces.entries, [later])
+  const overhead = Buffer.byteLength(JSON.stringify({ text: '\u2028' }))
+  const atBytes = { text: 'é'.repeat(Math.floor((TORN_RECORD_LIMIT.bytes - overhead) / 2)) + 'x'.repeat((TORN_RECORD_LIMIT.bytes - overhead) % 2) + '\u2028' }
+  assert.equal(Buffer.byteLength(JSON.stringify(atBytes)), TORN_RECORD_LIMIT.bytes)
+  assert.deepEqual(parsedTranscript(JSON.stringify(atBytes).replaceAll('\u2028', '\n')).entries, [atBytes])
+  const overBytes = JSON.stringify({ text: atBytes.text + 'x' }).replaceAll('\u2028', '\n')
+  const bytes = parsedTranscript(`${overBytes}\n${tail}`)
+  assert.equal(bytes.invalid, 2)
+  assert.deepEqual(bytes.entries, [later])
+})
+
+test('transcriptRecords and scan bound parse attempts on 20,000 consecutive broken object lines', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'ct-torn-cost-')), file = path.join(root, 'transcript.jsonl'), count = 20_000
+  for (const line of ['{broken}', '{"text":"broken}']) {
+    const raw = `${line}\n`.repeat(count)
+    await writeFile(file, raw)
+    const parse = JSON.parse
+    let attempts = 0
+    const mock = t.mock.method(JSON, 'parse', (...args) => { attempts++; return parse(...args) })
+    try {
+      const parsed = parsedTranscript(raw)
+      assert.equal(parsed.invalid, count)
+      assert.deepEqual(parsed.entries, [])
+      const scanned = await scan(file)
+      assert.equal(scanned.invalid, count)
+      assert.deepEqual(scanned.ids, [])
+      assert.ok(attempts <= count * 4, `${attempts} parse attempts for ${count} lines read twice`)
+    } finally { mock.mock.restore() }
+  }
+})
 
 test('normalize collapses replays and reports conflicts', () => {
   const a = entry('user', 1, null, id(0))
@@ -2731,6 +2867,144 @@ test('accounts labels a login held in a claude-acc account directory', async () 
   const row = (await accounts(h.paths)).find((candidate) => candidate.account === account && candidate.org === org)
 
   assert.equal(row.label, 'switched@example.com \u00b7 Switched Team')
+})
+
+test('accounts name a Desktop-only login and its organizations by what Claude reports and keep them after a switch', async (t) => {
+  const h = await home()
+  const io = { cookies: new Map([['sessionKey', 'fixture']]), userAgent: 'fixture' }
+  const personal = id(930)
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push([new URL(url).pathname, options.headers.cookie])
+    return Response.json({ uuid: h.acct.Q.toUpperCase(), email_address: 'q@example.com', memberships: [
+      { organization: { uuid: h.org.Q, name: 'Quill Team', raven_type: 'team' } },
+      { organization: { uuid: personal, name: "q@example.com's Organization", raven_type: null, capabilities: ['chat', 'claude_pro'] } },
+      { organization: { uuid: 'not-a-uuid', name: 'Ignored' } }
+    ] })
+  })
+  await writeFile(h.paths.desktop, JSON.stringify({ lastKnownAccountUuid: h.acct.Q }))
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  await writeFile(h.paths.cookies, 'fixture')
+  assert.equal((await accounts(h.paths)).find(row => row.account === h.acct.Q).label, `${h.acct.Q.slice(0, 8)} \u00b7 ${h.org.Q.slice(0, 8)}`)
+
+  assert.equal(await learnDesktopLogin(h.paths, io), 'q@example.com')
+  await utimes(h.paths.cookies, new Date(), new Date(Date.now() + 60_000))
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  await writeFile(h.paths.desktop, JSON.stringify({ lastKnownAccountUuid: h.acct.P }))
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+
+  assert.deepEqual(requests, [['/api/account', 'sessionKey=fixture']])
+  assert.equal((await accounts(h.paths)).find(row => row.account === h.acct.Q).label, 'q@example.com \u00b7 Quill Team')
+  assert.deepEqual(JSON.parse(await readFile(path.join(h.paths.state, 'logins.json'), 'utf8')).orgs, { [h.org.Q]: 'Quill Team', [personal]: 'Personal' })
+})
+
+test('a known login that opens a new organization in Desktop gets the organization name', async (t) => {
+  const h = await home()
+  const io = { cookies: new Map([['sessionKey', 'fixture']]), userAgent: 'fixture' }
+  const team = id(931)
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++
+    return Response.json({ uuid: h.acct.T, email_address: 'renamed@example.com', memberships: [{ organization: { uuid: team, name: 'New Team', raven_type: 'enterprise' } }] })
+  })
+  await writeFile(h.paths.desktop, JSON.stringify({ lastKnownAccountUuid: h.acct.T }))
+  await writeFile(h.paths.cookies, 'fixture')
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(calls, 0)
+  await mkdir(path.join(h.paths.records, h.acct.T, team), { recursive: true })
+
+  assert.equal(await learnDesktopLogin(h.paths, io), 'renamed@example.com')
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(calls, 1)
+  assert.equal((await accounts(h.paths)).find(row => row.account === h.acct.T && row.org === team).label, 't@example.com \u00b7 New Team')
+})
+
+test('a Desktop login lookup for another account or a failed one stores nothing and retries after Desktop rewrites its cookies', async (t) => {
+  const h = await home()
+  const io = { cookies: new Map([['sessionKey', 'fixture']]), userAgent: 'fixture' }
+  const replies = [{ uuid: h.acct.T, email_address: 'other@example.com', memberships: [{ organization: { uuid: h.org.Q, name: 'Wrong', raven_type: 'team' } }] }, null, { uuid: h.acct.Q, email_address: 'q@example.com' }]
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    const reply = replies[calls++]
+    if (!reply) throw new Error('offline')
+    return Response.json(reply)
+  })
+  const rewrite = (minutes) => utimes(h.paths.cookies, new Date(), new Date(1_800_000_000_000 + minutes * 60_000))
+  await writeFile(h.paths.desktop, JSON.stringify({ lastKnownAccountUuid: h.acct.Q }))
+  await writeFile(h.paths.cookies, 'fixture')
+  await rewrite(0)
+
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(calls, 1)
+  await rewrite(1)
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  await rewrite(2)
+  assert.equal(await learnDesktopLogin(h.paths, io), 'q@example.com')
+  await rewrite(3)
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(calls, 4)
+  assert.deepEqual(JSON.parse(await readFile(path.join(h.paths.state, 'logins.json'), 'utf8')), { emails: { [h.acct.Q]: 'q@example.com' }, orgs: {}, tried: { [h.acct.Q]: 1_800_000_000_000 + 3 * 60_000 }, members: {} })
+  assert.equal((await accounts(h.paths)).find(row => row.account === h.acct.T).email, 't@example.com')
+})
+
+test('a Desktop login asks claude.ai for its organizations again only for a folder created after the last answer', async (t) => {
+  const h = await home()
+  const io = { cookies: new Map([['sessionKey', 'fixture']]), userAgent: 'fixture' }
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++
+    return Response.json({ uuid: h.acct.Q, email_address: 'q@example.com', memberships: [{ organization: { uuid: h.org.Q, name: "q@example.com's Organization", raven_type: null } }] })
+  })
+  const rewrite = (minutes) => utimes(h.paths.cookies, new Date(), new Date(1_800_000_000_000 + minutes * 60_000))
+  await writeFile(h.paths.desktop, JSON.stringify({ lastKnownAccountUuid: h.acct.Q }))
+  await writeFile(h.paths.cookies, 'fixture')
+  await rewrite(0)
+  assert.equal(await learnDesktopLogin(h.paths, io), 'q@example.com')
+  await rewrite(1)
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(calls, 1)
+
+  await new Promise(resolve => setTimeout(resolve, 5))
+  await mkdir(path.join(h.paths.records, h.acct.Q, h.org.Z), { recursive: true })
+  await rewrite(2)
+  assert.equal(await learnDesktopLogin(h.paths, io), 'q@example.com')
+  await rewrite(3)
+  assert.equal(await learnDesktopLogin(h.paths, io), null)
+  assert.equal(calls, 2)
+  assert.deepEqual(JSON.parse(await readFile(path.join(h.paths.state, 'logins.json'), 'utf8')).members[h.acct.Q].orgs, [h.org.Q])
+  const row = (await accounts(h.paths)).find(candidate => candidate.account === h.acct.Q && candidate.org === h.org.Z)
+  assert.equal(row.stray, true)
+  assert.equal(row.label, 'q@example.com · Personal (stray)')
+})
+
+test('a folder Desktop leaves for the old account during a sign-in switch is hidden when empty, tagged with sessions and never a destination', async () => {
+  const h = await home()
+  const sid = id(941)
+  await mkdir(path.join(h.paths.records, h.acct.P, h.org.Z), { recursive: true })
+  await mkdir(path.join(h.paths.records, h.acct.Q, h.org.T), { recursive: true })
+  await mkdir(h.paths.state, { recursive: true })
+  await writeFile(path.join(h.paths.state, 'logins.json'), JSON.stringify({ emails: { [h.acct.Q]: 'q@example.com' }, orgs: { [h.org.Q]: 'Personal' },
+    members: { [h.acct.Q]: { orgs: [h.org.Q], at: 1 }, [h.acct.T]: { orgs: [id(940)], at: 1 } } }))
+  await writeFile(path.join(h.paths.records, h.acct.Q, h.org.T, `local_${sid}.json`), JSON.stringify({ sessionId: `local_${sid}`, cliSessionId: sid, cwd: '/tmp/fixture', title: 'Left behind', isArchived: false }))
+  const rows = await accounts(h.paths)
+  const row = (account, org) => rows.find(candidate => candidate.account === account && candidate.org === org)
+
+  assert.equal(row(h.acct.P, h.org.Z).stray, true, 'another login owns this personal organization')
+  assert.equal(row(h.acct.Q, h.org.T).stray, true, 'claude.ai lists only the personal organization')
+  assert.equal(row(h.acct.Q, h.org.T).label, 'q@example.com · Team T (stray)')
+  assert.equal(row(h.acct.T, h.org.T).stray, false, 'a CLI login confirms the pair')
+  assert.equal(row(h.acct.Q, h.org.Q).stray, false)
+  assert.equal(row(h.acct.Z, h.org.Z).stray, false)
+
+  const listed = JSON.parse((await cli(h.root, ['accounts', '--json'])).stdout)
+  assert.equal(listed.some(candidate => candidate.account === h.acct.P && candidate.org === h.org.Z), false)
+  assert.equal(listed.find(candidate => candidate.account === h.acct.Q && candidate.org === h.org.T).stray, true)
+  assert.doesNotMatch((await cli(h.root, ['accounts'])).stdout, /\(stray\)\s+0 \| -/)
+  const refused = await cli(h.root, ['--from', h.acct.Z, '--to', `${h.acct.Q} ${h.org.T}`, '--json'])
+  assert.notEqual(refused.code, 0)
+  assert.match(JSON.parse(refused.stdout).reason, /Team T \(stray\) is a folder Claude Desktop left behind during a sign-in switch/)
+  assert.deepEqual(await readdir(path.join(h.paths.records, h.acct.Q, h.org.T)), [`local_${sid}.json`])
 })
 
 test('menubar snapshot renders live accounts without installing', async () => {
@@ -4826,7 +5100,7 @@ test('artifact legacy cache upgrades preserve warm history and manifest hits', a
   assert.ok(indexed.every(file => path.basename(file) === `${SOURCE}.jsonl` || path.basename(path.dirname(path.dirname(file))) === SOURCE))
   const saved = JSON.parse(await readFile(file))
   assert.deepEqual(saved.histories, cache.histories)
-  assert.equal(saved.version, 13)
+  assert.equal(saved.version, 14)
   assert.equal(saved.semanticVersion, 3)
   f.remote = f.main
   f.updated = '2026-09-02T00:00:00.000Z'
@@ -8001,6 +8275,30 @@ test('compatible Desktop parent and archived fork move separately and undo witho
   }
 })
 
+test('a torn Desktop fork moves with its parent retained and its original bytes preserved', async () => {
+  const h = await home(), child = id(777)
+  const base = [entry('user', 1, null, SOURCE, { message: { role: 'user', content: 'first\u2028second\u2028third' } }), entry('assistant', 2, 1, SOURCE)]
+  await h.write(SOURCE, base)
+  await h.write(child, fork(base, SOURCE, child, 'Torn fork'))
+  const transcript = path.join(h.project, `${child}.jsonl`)
+  await writeFile(transcript, (await readFile(transcript, 'utf8')).replaceAll('\u2028', '\n'))
+  const before = await readFile(transcript)
+  await h.record('T', SOURCE, rehomeRecord({ title: 'Parent' }))
+  await h.record('P', child, rehomeRecord({ title: 'Torn fork', forkedFromSessionId: `local_${SOURCE}` }))
+  const all = await accounts(h.paths), from = all.find(a => a.account === h.acct.P), to = all.find(a => a.account === h.acct.T)
+  const inv = await inventory([from], to, h.paths, () => {}, { writeCache: true, processes: [] })
+  assert.equal(inv.blocked.length, 0)
+  assert.deepEqual(inv.move.map(row => row.id), [child])
+  const moved = await move(inv, to, h.paths)
+  assert.equal(moved.ok, true)
+  assert.deepEqual((await readdir(h.dir('T'))).sort(), [`local_${SOURCE}.json`, `local_${child}.json`].sort())
+  assert.deepEqual(await readFile(transcript), before)
+  assert.equal((await scan(transcript)).invalid, 0)
+  await undo(h.paths)
+  assert.deepEqual(await readFile(transcript), before)
+  assert.deepEqual(await readdir(h.dir('T')), [`local_${SOURCE}.json`])
+})
+
 test('a Desktop fork is preserved when its parent already covers its history in the destination', async () => {
   const h = await home(), child = id(777)
   const base = [entry('user', 1, null, SOURCE), entry('assistant', 2, 1, SOURCE)]
@@ -8644,7 +8942,7 @@ test('rehome retirement allows shared growth without duplicate records', async (
 })
 
 test('corrupt and legacy planning caches refresh replay analysis', async () => {
-  for (const state of ['corrupt', 'legacy']) {
+  for (const state of ['corrupt', 'legacy', 'before-torn-records']) {
     const h = await home()
     const teamDir = path.join(h.paths.records, h.acct.P, h.org.T)
     await mkdir(teamDir, { recursive: true })
@@ -8665,7 +8963,7 @@ test('corrupt and legacy planning caches refresh replay analysis', async () => {
     const to = all.find((a) => a.account === h.acct.P && a.org === h.org.T)
     await inventory([from], to, h.paths, () => {}, { writeCache: true, processes: [] })
     const file = path.join(h.paths.state, 'cache.json'), stored = JSON.parse(await readFile(file))
-    stored.version = 10
+    stored.version = state === 'before-torn-records' ? 13 : 10
     for (const row of Object.values(stored.histories)) {
       row.value.result.conflicts = 10
       row.value.result.comparable = false
@@ -8677,7 +8975,7 @@ test('corrupt and legacy planning caches refresh replay analysis', async () => {
     assert.equal(inv.cacheStats.historyHits, 0)
     assert.ok(inv.cacheStats.historyMisses > 0)
     const refreshed = JSON.parse(await readFile(file))
-    assert.equal(refreshed.version, 13)
+    assert.equal(refreshed.version, 14)
     assert.equal(refreshed.semanticVersion, 3)
     assert.ok(Object.values(refreshed.histories).every(row => row.value.result.conflicts === 0 && row.value.result.comparable))
     const warm = await inventory([from], to, h.paths, () => {}, { processes: [] })
@@ -10254,16 +10552,38 @@ struct StateChecks {
         precondition(command[command.firstIndex(of: "--to")! + 1] == Demo.accounts[2].selector)
         precondition(!command.contains("undo"))
         precondition(!model.sweeping && model.running)
-        for field in ["record unavailable", "isStarred", "title", "isArchived"] {
+        for field in ["record unavailable", "isStarred", "title", "isArchived", "mixed"] {
             requests = []
             let item = Model(demo: Demo.accounts)
             item.checkSweep()
-            requests[0].1("{\"swept\":true,\"ok\":true,\"changed\":[{\"id\":\"fixture\",\"title\":\"Fixture\",\"fields\":[\"" + field + "\"]}]}")
+            let changed = field == "mixed"
+                ? #"{"id":"renamed","title":"Renamed","fields":["title","isArchived","isStarred"]},{"id":"missing","title":"Missing","fields":["record unavailable"]},{"id":"unreadable","title":"Unreadable","fields":["record unavailable"]}"#
+                : #"{"id":"fixture","title":"Fixture","fields":[""# + field + #""]}"#
+            requests[0].1(#"{"swept":true,"ok":true,"complete":true,"changed":["# + changed + "]}")
             requests[0].2(0, "")
-            let unavailable = field == "record unavailable"
-            precondition(item.symbol == (unavailable ? "exclamationmark.triangle" : "info.circle"))
-            precondition(item.note.contains(unavailable ? "cannot be read" : ["isStarred": "starred state", "isArchived": "archive state", "title": "title"][field]!))
-            precondition(item.detailLines.contains { $0.1.contains("Fixture") })
+            let unavailable = field == "record unavailable" || field == "mixed"
+            let records = field == "mixed" ? "2 moved session records" : "1 moved session record"
+            precondition(item.symbol == (unavailable ? "exclamationmark.triangle" : "arrow.left.arrow.right"), field)
+            precondition(item.note == (unavailable ? records + " cannot be read. Check Details." : ""), field)
+            precondition(item.detailLines.map(\.1) == (field == "mixed" ? ["Missing | missing | record unavailable\nUnreadable | unreadab | record unavailable"] : unavailable ? ["Fixture | fixture | record unavailable"] : []), field)
+            item.checkSweep()
+            requests[1].1(#"{"swept":true,"ok":true,"complete":true,"changed":[{"id":"renamed","title":"Renamed","fields":["title","isArchived","isStarred"]}]}"#)
+            requests[1].2(0, "")
+            precondition(item.symbol == "arrow.left.arrow.right" && item.note.isEmpty && item.detailLines.isEmpty)
+        }
+        for (event, expected, details) in [
+            (#"{"refused":["First | desktop record changed"]}"#, "Undo stopped: 1 moved session changed or is still open. Nothing was undone.", [("kept", "First | desktop record changed")]),
+            (#"{"refused":["First | desktop record changed","Second | transcript changed"]}"#, "Undo stopped: 2 moved sessions changed or are still open. Nothing was undone.", [("kept", "First | desktop record changed"), ("kept", "Second | transcript changed")]),
+            (#"{"refused":["First | running worker"]}"#, "Undo stopped: 1 moved session changed or is still open. Nothing was undone.", [("kept", "First | running worker")]),
+            (#"{"refused":["First | changed"],"retained":true}"#, "Undo stopped. The move's records need checking.", [("kept", "First | changed")]),
+            (#"{"refused":["First | missing"],"reason":"Undo refused, recovery artifacts are missing or blocked"}"#, "Undo stopped. The move's records need checking.", [("kept", "First | missing"), ("reason", "Undo refused, recovery artifacts are missing or blocked")])
+        ] {
+            let item = Model(demo: Demo.accounts)
+            item.checkOperation(["undo", "--json"])
+            item.handle(event)
+            item.checkFinish(1)
+            precondition(item.note == expected && !item.restartAvailable)
+            precondition(item.detailLines.elementsEqual(details, by: ==))
         }
         func accountResponse(_ pending: Bool) -> String {
             String(data: try! JSONSerialization.data(withJSONObject: Demo.accounts.enumerated().map { index, account -> [String: Any] in
@@ -10416,11 +10736,15 @@ struct StateChecks {
             requests[1].2(0, "")
             return model
         }
+        let metadataChanges = ["[]"] + ["title", "isArchived", "isStarred"].map { #"[{"id":"fixture","fields":[""# + $0 + #""]}]"# }
         for typed in [false, true] {
-            let completed = failedFinishModel(typed)
-            precondition(completed.note == "Move stopped: the operation did not complete.")
-            sweepReply(completed, cleanSweep)
-            precondition(completed.note == "No remaining work" && completed.lines.isEmpty)
+            for changed in metadataChanges {
+                let completed = failedFinishModel(typed)
+                precondition(completed.note == "Move stopped: the operation did not complete.")
+                sweepReply(completed, repeatError)
+                sweepReply(completed, #"{"swept":true,"ok":true,"complete":true,"receipt":"receipt-one","changed":"# + changed + "}")
+                precondition(completed.note == "No remaining work" && completed.lines.isEmpty)
+            }
             for event in [
                 #"{"swept":true,"ok":false,"receipt":"receipt-one"}"#,
                 #"{"swept":true,"ok":true,"complete":false,"receipt":"receipt-one"}"#,
@@ -10490,8 +10814,11 @@ struct StateChecks {
         precondition(refreshedRefusals.receiptSummaries.count == 1)
         precondition(refreshedRefusals.pendingPrompt == "233 moved. 10 sessions were not moved.")
         precondition(!refreshedRefusals.pendingReady)
-        sweepReply(refreshedRefusals, #"{"swept":true,"ok":true,"complete":true,"summary":"# + summary + "}")
-        precondition(refreshedRefusals.note == "233 moved. 10 sessions were not moved.")
+        for changed in metadataChanges {
+            sweepReply(refreshedRefusals, #"{"swept":true,"ok":true,"complete":true,"summary":"# + summary + #","changed":"# + changed + "}")
+            precondition(refreshedRefusals.note == "233 moved. 10 sessions were not moved.")
+            precondition(refreshedRefusals.lines.map(\.0) == ["history check", "waiting on parent", "task collision"])
+        }
         let recoveredCloud = failedFinishModel()
         sweepReply(recoveredCloud, #"{"swept":true,"ok":true,"complete":true,"receipt":"receipt-one","failed":[],"notMoved":[{"id":"fixture","error":"task family missing"}]}"#)
         precondition(recoveredCloud.note == "No remaining work")
@@ -10512,16 +10839,16 @@ struct StateChecks {
             precondition(!limited.pendingReady && limited.primaryTitle == nil && limited.canKeepLocal && limited.screen == .blocked)
             if name == "48-parser-limit" { precondition(limited.detailLines.contains { $0.1.contains("CLOUD_PARSER_LIMIT") }) }
         }
-        for completedReceipt in ["synthetic-receipt", "another-receipt"] {
+        for (completedReceipt, changed) in metadataChanges.map({ ("synthetic-receipt", $0) }) + [("another-receipt", "[]")] {
             requests = []
             let resolved = Model(demo: try! JSONDecoder().decode([Account].self, from: Data(wordingAccounts("17-uncertain").utf8)))
-            sweepReply(resolved, #"{"swept":true,"ok":true,"complete":false,"issues":0,"restart":true,"moved":2,"receipt":"synthetic-receipt"}"#)
+            sweepReply(resolved, #"{"swept":true,"ok":true,"complete":false,"issues":0,"restart":true,"moved":2,"receipt":"synthetic-receipt","changed":"# + changed + "}")
             let notice = resolved.note
             sweepReply(resolved, #"{"swept":true,"ok":false,"complete":false,"issues":1,"error":"Synthetic cloud failure","receipt":"synthetic-receipt"}"#)
             precondition(resolved.restartAvailable && resolved.symbol == "exclamationmark.triangle")
             refreshReply(resolved, wordingAccounts("01-done"))
             precondition(resolved.pendingAccounts.isEmpty)
-            sweepReply(resolved, #"{"swept":true,"ok":true,"complete":true,"issues":0,"receipt":""# + completedReceipt + #""}"#)
+            sweepReply(resolved, #"{"swept":true,"ok":true,"complete":true,"issues":0,"receipt":""# + completedReceipt + #"","changed":"# + changed + "}")
             if completedReceipt == "another-receipt" {
                 precondition(resolved.symbol == "exclamationmark.triangle")
                 precondition(resolved.detailLines.contains { $0.1.contains("Synthetic cloud failure") })
@@ -10991,7 +11318,7 @@ struct StateChecks {
         updater.links.last!.action()
         let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
         precondition(launches.count == 1 && updater.note == "Updating to 4.10.0." && updater.links.isEmpty && !updater.canMutate)
-        precondition(launches[0].0.executableURL?.path == "/bin/npx" && launches[0].0.arguments == ["-y", "claude-transplant@4.10.0", "menubar"])
+        precondition(launches[0].0.executableURL?.path == "/bin/npx" && launches[0].0.arguments == ["-y", "--prefer-online", "claude-transplant@4.10.0", "menubar"])
         precondition(launches[0].0.environment?["PATH"] == "/bin:" + path && launches[0].0.environment?["HOME"] == ProcessInfo.processInfo.environment["HOME"])
         updater.reset()
         precondition(updater.note == "Updating to 4.10.0." && requests.isEmpty)
@@ -11009,7 +11336,7 @@ struct StateChecks {
         requests[0].2(0, "")
         queuedUpdate.checkSweep()
         queuedUpdate.update()
-        precondition(launches.count == 3 && requests.count == 1 && launches[2].0.arguments == ["-y", "claude-transplant@4.10.0", "menubar"])
+        precondition(launches.count == 3 && requests.count == 1 && launches[2].0.arguments == ["-y", "--prefer-online", "claude-transplant@4.10.0", "menubar"])
         print("Swift queue and metadata states passed")
     }
 }
@@ -11498,8 +11825,12 @@ test('synthetic menubar installation reports the package version without invokin
     }
   `
   for (let attempt = 0; attempt < 2; attempt++) {
-    const result = await cli(h.root, ['menubar'], setup)
+    const result = await cli(h.root, ['menubar'], setup + (attempt ? `
+      process.stdout._write = (_chunk, _encoding, callback) => callback(Object.assign(new Error('synthetic closed stdout'), { code: 'EPIPE' }))
+    ` : ''))
     assert.equal(result.code, 0, result.stderr)
+    assert.equal(result.stderr, '')
+    if (attempt === 0) assert.match(result.stdout, /menubar installed/)
     const script = path.join(h.paths.state, 'Claude Transplant.app/Contents/Resources/transplant.js')
     const { stdout } = await promisify(execFile)(process.execPath, [script, '--version'], { env: { ...process.env, HOME: h.root } })
     assert.equal(stdout.trim(), JSON.parse(await readFile(path.join(here, 'package.json'))).version)
@@ -12222,4 +12553,786 @@ test('native string-size errors during final verification become scoped parser l
   now += 60000
   assert.equal((await finishPending(f.h.paths, f.options)).pending, true)
   assert.equal(f.rows[0].reads, reads)
+})
+
+const sectionStore = state => JSON.stringify({ state, version: 1, shared: 1 })
+const sectionMemory = initial => {
+  const data = new Map(Object.entries(initial))
+  return { getItem: key => data.get(key) ?? null, setItem: (key, value) => data.set(key, value), removeItem: key => data.delete(key), data }
+}
+const sectionFixture = (state, legacy = {}) => sectionSnapshot(sectionMemory({ 'dframe-store': sectionStore(state), ...legacy }), 'https://claude.ai')
+const sectionLayout = () => ({
+  customGroupsByScope: { 'account/org': {
+    groups: [{ id: 'later', name: 'Later 🧪', mode: 'code', icon: 'star' }, { id: 'now', name: 'Now', mode: 'code' }, { id: 'empty', name: 'Empty', mode: 'chat' }],
+    assignments: { 'code:one': 'now', 'code:two': 'later', 'chat:three': 'empty' },
+    order: { later: ['code:two'], now: ['code:one'], empty: ['chat:three'] },
+    orderedGroups: ['later', 'now', 'empty'], pinnedName: 'Priority', pinnedAfter: 'later'
+  } },
+  codeSidebarByScope: { 'account/org': { prefsSeeded: true, migratedFrom: 1, sections: [
+    { id: 'pinned', kind: 'pinned', order: 0, shown: true, collapsed: false },
+    { id: 'later', kind: 'manual', name: 'Later 🧪', order: 1, members: ['code:two'], collapsed: true, groupBy: 'none', sortBy: 'alpha', ascending: true, show: { emptyGroups: true } },
+    { id: 'now', kind: 'manual', order: 2, members: ['code:one'], shown: false },
+    { id: 'sessions', kind: 'sessions', order: 3 }
+  ] } },
+  pinnedOrder: ['code:two', 'chat:three'], navPinnedIds: ['code:one'], collapsedGroups: ['custom-later']
+})
+
+test('sections snapshots contain sidebar stores only and reject unsupported formats', () => {
+  const memory = sectionMemory({ 'dframe-store': sectionStore(sectionLayout()), cookie: 'secret', conversation: 'private' })
+  const snapshot = sectionSnapshot(memory, 'https://claude.ai')
+  assert.equal(JSON.stringify(snapshot).includes('secret'), false)
+  assert.equal(JSON.stringify(snapshot).includes('private'), false)
+  assert.throws(() => sectionSnapshot(sectionMemory({}), 'https://claude.ai'), /absent/)
+  assert.throws(() => sectionSnapshot(sectionMemory({ 'dframe-store': '{' }), 'https://claude.ai'))
+  assert.throws(() => sectionSnapshot(sectionMemory({ 'dframe-store': JSON.stringify({ version: 2, state: {} }) }), 'https://claude.ai'), /version/)
+})
+
+test('sections restore keeps full section metadata, ordering, empty groups, Chat membership and unrelated settings', () => {
+  const source = sectionFixture({ ...sectionLayout(), sidebarWidth: 200 })
+  const current = sectionFixture({ sidebarWidth: 400, interfaceFont: 'system', customGroupsByScope: {}, codeSidebarByScope: {} })
+  const plan = sectionPlan(source, current)
+  const state = JSON.parse(plan.changes[0].after).state
+  assert.deepEqual(state.customGroupsByScope, sectionLayout().customGroupsByScope)
+  assert.deepEqual(state.codeSidebarByScope, sectionLayout().codeSidebarByScope)
+  assert.deepEqual(state.pinnedOrder, ['code:two', 'chat:three'])
+  assert.equal(state.sidebarWidth, 400)
+  assert.equal(state.interfaceFont, 'system')
+  assert.deepEqual(sectionPlan(source, source).changes, [])
+  assert.throws(() => sectionPlan(source, { ...current, origin: 'https://example.com' }), /origins/)
+})
+
+test('sections cross-account plans remap only explicit members and preserve source and other scopes', () => {
+  const state = sectionLayout(), source = sectionFixture(state), original = JSON.stringify(source)
+  const current = sectionFixture({ ...state, customGroupsByScope: { 'other/org': { groups: [], assignments: {}, order: {} } }, codeSidebarByScope: {}, pinnedOrder: ['chat:existing'] })
+  const options = { fromScope: 'account/org', toScope: 'destination/org', mapping: { 'code:one': 'code:one', 'code:two': 'code:new-two' } }
+  const plan = sectionPlan(source, current, options), result = JSON.parse(plan.changes[0].after).state
+  assert.equal(JSON.stringify(source), original)
+  assert.deepEqual(result.customGroupsByScope['other/org'], { groups: [], assignments: {}, order: {} })
+  assert.deepEqual(result.customGroupsByScope['destination/org'].assignments, { 'code:one': 'now', 'code:new-two': 'later' })
+  assert.deepEqual(result.customGroupsByScope['destination/org'].orderedGroups, ['later', 'now', 'empty'])
+  assert.deepEqual(result.codeSidebarByScope['destination/org'].sections[1].members, ['code:new-two'])
+  assert.deepEqual(result.pinnedOrder, ['chat:existing', 'code:new-two'])
+  assert(plan.warnings.some(row => row.includes('chat:three')))
+  assert(plan.warnings.some(row => row.includes('not verified')))
+  assert.throws(() => sectionPlan(source, current, { ...options, mapping: undefined }), /mapping/)
+  assert.throws(() => sectionPlan(source, current, { ...options, mapping: { 'chat:three': 'code:one' } }), /types/)
+  assert.throws(() => sectionPlan(source, current, { ...options, mapping: { 'code:one': 'code:same', 'code:two': 'code:same' } }), /unique/)
+  const occupied = sectionFixture({ customGroupsByScope: { 'destination/org': { groups: [], assignments: {}, order: {} } } })
+  assert.throws(() => sectionPlan(source, occupied, options), /already exists/)
+})
+
+test('sections restore includes legacy mirrors and undo restores exact original bytes', () => {
+  const source = sectionFixture(sectionLayout(), { 'dframe-group-scopes': JSON.stringify({ 'account/org': sectionLayout().customGroupsByScope['account/org'] }), 'dframe-code-sections': JSON.stringify({ 'account/org': sectionLayout().codeSidebarByScope['account/org'] }) })
+  const current = sectionFixture({ sidebarWidth: 300 })
+  const memory = sectionMemory(Object.fromEntries(Object.entries(current.stores).filter(([, value]) => value !== null)))
+  const plan = sectionPlan(source, current)
+  assert.equal(plan.changes.length, 3)
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt').status, 'applied')
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt').alreadyApplied, true)
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+  for (const [key, value] of Object.entries(current.stores)) assert.equal(memory.getItem(key), value)
+})
+
+test('sections refuse stale previews, later edits, wrong origins and unapproved keys before any write', () => {
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  memory.setItem('dframe-store', sectionStore({ changed: true }))
+  const before = [...memory.data]
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /changed since preview/)
+  assert.deepEqual([...memory.data], before)
+  assert.throws(() => applySectionPlan(memory, 'https://other.com', plan, 'receipt'), /origin/)
+  assert.throws(() => sectionRestoreScript({ ...plan, changes: [{ key: 'auth', before: null, after: '{}' }] }), /storage key/)
+  assert.throws(() => sectionRestoreScript({ ...plan, changes: [...plan.changes, ...plan.changes] }), /repeated/)
+  memory.setItem('dframe-store', current.stores['dframe-store'])
+  applySectionPlan(memory, source.origin, plan, 'receipt')
+  memory.setItem('dframe-store', sectionStore({ changed: true }))
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt', true), /changed since preview/)
+})
+
+test('sections pending receipts recover interrupted multi-key restores and interrupted undo', () => {
+  const source = sectionFixture(sectionLayout(), { 'dframe-group-scopes': '{}' }), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  const write = memory.setItem, remove = memory.removeItem
+  let fail = true
+  const maybeFail = key => { if (key === 'dframe-group-scopes' && fail) { fail = false; throw new Error('disk full') } }
+  memory.setItem = (key, value) => { maybeFail(key); return write(key, value) }
+  memory.removeItem = key => { maybeFail(key); return remove(key) }
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /disk full/)
+  assert.equal(JSON.parse(memory.getItem('receipt')).status, 'pending')
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+  for (const [key, value] of Object.entries(current.stores)) assert.equal(memory.getItem(key), value)
+  applySectionPlan(memory, source.origin, plan, 'receipt')
+  fail = true
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt', true), /disk full/)
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+})
+
+test('sections generated browser scripts execute independently and safely escape section names', async () => {
+  const { runInNewContext } = await import('node:vm')
+  const source = sectionFixture({ ...sectionLayout(), collapsedGroups: ['</script>\u2028` ${throwError()}'] }), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  let reloads = 0
+  const context = { localStorage: memory, location: { origin: source.origin, reload() { reloads++ } } }
+  assert.equal(runInNewContext(sectionRestoreScript(plan), context).status, 'applied')
+  assert.equal(runInNewContext(sectionRestoreScript(plan, true), context).status, 'undone')
+  assert.equal(reloads, 2)
+  let downloaded
+  Object.assign(context, { Blob: class { constructor(parts) { downloaded = JSON.parse(parts[0]) } }, URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} }, document: { createElement: () => ({ click() {} }) }, setTimeout: callback => callback() })
+  assert.equal(runInNewContext(sectionBackupScript(), context).exported, true)
+  assert.equal(downloaded.format, 'claude-transplant-sections')
+})
+
+test('sections CLI validates commands and required inputs without accessing Claude state', async () => {
+  assert.match(await sectionsCommand(['--help']), /No command reads or writes Claude data/)
+  assert.match(await sectionsCommand(['backup-script']), /sectionSnapshot/)
+  await assert.rejects(sectionsCommand(['plan']), /source.*required/)
+  await assert.rejects(sectionsCommand(['backup-script', '--cloud', 'yes']), /Invalid/)
+  await assert.rejects(sectionsCommand(['apply-script', '--plan', 'one', '--plan', 'two']), /Invalid/)
+  await assert.rejects(sectionsCommand(['unknown']), /Unknown/)
+})
+
+
+test('sections do not change layout when saving the recovery receipt fails', () => {
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores)
+  memory.setItem = () => {}
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /save layout receipt/)
+  assert.equal(memory.getItem('dframe-store'), current.stores['dframe-store'])
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'dframe-store'), /receipt key/)
+})
+
+test('sections detect a failed completion receipt and retain recovery data', () => {
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current), memory = sectionMemory(current.stores), write = memory.setItem
+  memory.setItem = (key, value) => { if (key === 'receipt' && JSON.parse(value).status === 'applied') return; write(key, value) }
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /receipt did not verify/)
+  assert.equal(JSON.parse(memory.getItem('receipt')).status, 'pending')
+  assert.equal(applySectionPlan(memory, source.origin, plan, 'receipt', true).status, 'undone')
+})
+
+test('sections cross-account plans support legacy layout tables without inventing conversation transfers', () => {
+  const layout = sectionLayout(), source = sectionFixture({}, { 'dframe-group-scopes': JSON.stringify(layout.customGroupsByScope), 'dframe-code-sections': JSON.stringify(layout.codeSidebarByScope) }), current = sectionFixture({})
+  const plan = sectionPlan(source, current, { fromScope: 'account/org', toScope: 'destination/org', mapping: { 'chat:three': 'chat:imported', 'code:two': 'code:two' } })
+  const groups = JSON.parse(plan.changes.find(change => change.key === 'dframe-group-scopes').after)
+  assert.deepEqual(groups['destination/org'].assignments, { 'code:two': 'later', 'chat:imported': 'empty' })
+  assert.deepEqual(groups['destination/org'].order.empty, ['chat:imported'])
+  const modern = JSON.parse(plan.changes.find(change => change.key === 'dframe-store').after).state
+  assert.deepEqual(modern.customGroupsByScope['destination/org'], groups['destination/org'])
+  assert.deepEqual(modern.codeSidebarByScope['destination/org'].sections[1].members, ['code:two'])
+  assert(plan.warnings.some(warning => warning.includes('not verified')))
+})
+
+test('sections CLI reads bounded snapshots and produces executable plans through the real entry point', async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'sections-cli-'))
+  try {
+    const source = path.join(root, 'source.json'), current = path.join(root, 'current.json'), planFile = path.join(root, 'plan.json')
+    await writeFile(source, JSON.stringify(sectionFixture(sectionLayout())))
+    await writeFile(current, JSON.stringify(sectionFixture({})))
+    const args = ['plan', '--source', source, '--current', current]
+    const plan = JSON.parse(await sectionsCommand(args))
+    await writeFile(planFile, JSON.stringify(plan))
+    assert.match(await sectionsCommand(['apply-script', '--plan', planFile]), /location.reload/)
+    assert.match(await sectionsCommand(['undo-script', '--plan', planFile]), /applySectionPlan/)
+    const result = spawnSync(process.execPath, [path.join(here, 'transplant.js'), 'sections', ...args], { encoding: 'utf8', env: { ...process.env, HOME: root } })
+    assert.equal(result.status, 0, result.stderr)
+    assert.deepEqual(JSON.parse(result.stdout), plan)
+    await fs.truncate(source, 17 * 1024 * 1024)
+    await assert.rejects(sectionsCommand(args), /under 16 MiB/)
+    await assert.rejects(sectionsCommand(['plan', '--source', root, '--current', current]), /regular JSON/)
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('sections reject malformed layout tables before generating or applying a restore', () => {
+  for (const state of [
+    { customGroupsByScope: [] },
+    { customGroupsByScope: { 'account/org': { groups: [], assignments: [], order: {} } } },
+    { customGroupsByScope: { 'account/org': { groups: [{ id: 'one', name: 'One' }, { id: 'one', name: 'Duplicate' }], assignments: {}, order: {} } } },
+    { customGroupsByScope: { 'account/org': { groups: [], assignments: {}, order: { one: [123] } } } },
+    { codeSidebarByScope: { 'account/org': { sections: [{ id: 'one', kind: 'manual', members: [123] }] } } },
+    { codeSidebarByScope: { 'account/org': { sections: [{ id: 'one', kind: 'manual' }, { id: 'one', kind: 'manual' }] } } },
+    { pinnedOrder: 'one' },
+    { navPinnedIds: [null] }
+  ]) assert.throws(() => sectionFixture(state), /Unsupported|Duplicate/)
+  const source = sectionFixture(sectionLayout()), current = sectionFixture({})
+  const plan = sectionPlan(source, current)
+  plan.changes[0].after = sectionStore({ codeSidebarByScope: [] })
+  assert.throws(() => sectionRestoreScript(plan), /Unsupported/)
+  const memory = sectionMemory(current.stores)
+  assert.throws(() => applySectionPlan(memory, source.origin, plan, 'receipt'), /Unsupported/)
+  assert.equal(memory.getItem('receipt'), null)
+  assert.equal(memory.getItem('dframe-store'), current.stores['dframe-store'])
+})
+
+const fixtureVarint = number => {
+  let value = BigInt(number), out = []
+  do { out.push(Number(value & 127n) | (value > 127n ? 128 : 0)); value >>= 7n } while (value)
+  return Buffer.from(out)
+}
+const nativeSidebarFixture = async (state = {}, extra = []) => {
+  const { ClassicLevel } = await import('classic-level')
+  const root = await fs.realpath(await mkdtemp(path.join(os.tmpdir(), 'ct-sidebar-native-')))
+  const paths = { ...layout(root), sidebar: path.join(root, 'leveldb') }
+  const key = name => Buffer.concat([Buffer.from('_https://claude.ai\0'), encodeSidebarString(name)])
+  const db = new ClassicLevel(paths.sidebar, { keyEncoding: 'buffer', valueEncoding: 'buffer' })
+  const value = encodeSidebarString(sectionStore(state))
+  const operations = [{ type: 'put', key: key('dframe-store'), value }, ...extra]
+  const size = operations.filter(row => row.key.subarray(0, 19).toString() === '_https://claude.ai\0').reduce((sum, row) => sum + row.key.length - Buffer.byteLength('_https://claude.ai\0') + row.value.length, 0)
+  await db.batch([...operations, { type: 'put', key: Buffer.from('VERSION'), value: Buffer.from('1') }, { type: 'put', key: Buffer.from('META:https://claude.ai'), value: Buffer.concat([Buffer.from([8, 1, 16]), fixtureVarint(size)]) }])
+  await db.close()
+  return { root, paths, key, size, open: () => new ClassicLevel(paths.sidebar, { keyEncoding: 'buffer', valueEncoding: 'buffer', createIfMissing: false }), close: () => fs.rm(root, { recursive: true, force: true }) }
+}
+
+test('sidebar native codecs preserve Latin-1, emoji, and unpaired UTF-16 code units', () => {
+  for (const value of ['', 'hello', 'café', 'Later 🧪', '\ud800', '\u0000']) assert.equal(decodeSidebarString(encodeSidebarString(value)), value)
+  assert.equal(encodeSidebarString('café')[0], 1)
+  assert.equal(encodeSidebarString('🧪')[0], 0)
+  for (const bytes of [Buffer.from([]), Buffer.from([2, 1]), Buffer.from([0, 1])]) assert.throws(() => decodeSidebarString(bytes), /encoding/)
+})
+
+test('sidebar native store applies and undoes an atomic layout batch without touching other origins', async () => {
+  const foreignKey = Buffer.from('_https://example.test\0\x01private'), foreignValue = Buffer.from('untouched')
+  const f = await nativeSidebarFixture({}, [{ type: 'put', key: foreignKey, value: foreignValue }])
+  let store
+  try {
+    store = await openSidebarStore(f.paths, { inspect: () => [], timestamp: () => 0 })
+    const before = await store.snapshot(), source = sectionFixture(sectionLayout()), plan = sectionPlan(source, before)
+    await store.preview(plan)
+    assert.equal((await store.apply(plan)).changed, 1)
+    assert.deepEqual(JSON.parse((await store.snapshot()).stores['dframe-store']), JSON.parse(source.stores['dframe-store']))
+    assert.equal((await store.apply(plan, { recover: true })).changed, 0)
+    await store.close(); store = null
+    const db = f.open()
+    assert.deepEqual(await db.get(foreignKey), foreignValue)
+    const raw = await db.get(f.key('dframe-store')), meta = await db.get(Buffer.from('META:https://claude.ai'))
+    const expectedSize = encodeSidebarString('dframe-store').length + raw.length
+    assert(meta.subarray(-fixtureVarint(expectedSize).length).equals(fixtureVarint(expectedSize)))
+    await db.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    await store.apply(plan, { undo: true })
+    assert.deepEqual(await store.snapshot(), before)
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar native store refuses running apps, database locks and unfamiliar schemas', async () => {
+  const f = await nativeSidebarFixture({})
+  let store
+  try {
+    await assert.rejects(openSidebarStore(f.paths, { inspect: () => [{ executable: '/Applications/Claude.app/Contents/MacOS/Claude' }] }), error => error.code === 'SIDEBAR_RESTART_REQUIRED')
+    const db = f.open(); await db.open()
+    await assert.rejects(openSidebarStore(f.paths, { inspect: () => [] }), /locked|lock|LOCK/)
+    await db.put(Buffer.from('VERSION'), Buffer.from('2')); await db.close()
+    await assert.rejects(openSidebarStore(f.paths, { inspect: () => [] }), /version/)
+    const reopened = f.open(); await reopened.put(Buffer.from('VERSION'), Buffer.from('1')); await reopened.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    const before = await store.snapshot(), plan = sectionPlan(sectionFixture(sectionLayout()), before)
+    await store.apply(plan)
+    await assert.rejects(store.apply(plan), error => error.code === 'SIDEBAR_CHANGED')
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar native store rejects malformed metadata, duplicate key encodings and symlinked profiles', async () => {
+  const f = await nativeSidebarFixture({})
+  let store
+  try {
+    const db = f.open()
+    await db.put(Buffer.from('META:https://claude.ai'), Buffer.from([8, 1, 18, 1, 0])); await db.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    const before = await store.snapshot(), plan = sectionPlan(sectionFixture(sectionLayout()), before)
+    await assert.rejects(store.preview(plan), /metadata schema/)
+    assert.deepEqual(await store.snapshot(), before)
+    await store.close(); store = null
+    const duplicate = f.open()
+    await duplicate.put(Buffer.concat([Buffer.from('_https://claude.ai\0\0'), Buffer.from('dframe-store', 'utf16le')]), encodeSidebarString(sectionStore({})))
+    await duplicate.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    await assert.rejects(store.snapshot(), /Duplicate Chromium/)
+    await store.close(); store = null
+    const alias = path.join(f.root, 'alias'); await symlink(f.paths.sidebar, alias)
+    await assert.rejects(openSidebarStore({ ...f.paths, sidebar: alias }, { inspect: () => [] }), /real directory/)
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar automatic mapping preserves Code section and member order while leaving Chat organization at its source', () => {
+  const snapshot = sectionFixture(sectionLayout()), before = JSON.stringify(snapshot)
+  const entries = [{ scope: 'account/org', from: 'code:one', to: 'code:one' }, { scope: 'account/org', from: 'code:two', to: 'code:new-two' }]
+  const plan = automaticSectionPlan(snapshot, ['account/org'], 'destination/org', entries)
+  const state = JSON.parse(plan.changes.find(change => change.key === 'dframe-store').after).state
+  assert.equal(JSON.stringify(snapshot), before)
+  assert.deepEqual(state.customGroupsByScope['account/org'], sectionLayout().customGroupsByScope['account/org'])
+  const target = state.customGroupsByScope['destination/org']
+  assert.deepEqual(target.groups.map(group => group.id), ['later', 'now'])
+  assert.deepEqual(target.assignments, { 'code:one': 'now', 'code:new-two': 'later' })
+  assert.deepEqual(target.orderedGroups, ['later', 'now'])
+  assert.equal(JSON.stringify(target).includes('chat:three'), false)
+  const sections = state.codeSidebarByScope['destination/org'].sections
+  assert.deepEqual(sections.map(section => section.id), ['pinned', 'later', 'now', 'sessions'])
+  assert.deepEqual(sections[1].members, ['code:new-two'])
+  assert.equal(sections[1].collapsed, true)
+  assert.equal(sections[1].ascending, true)
+})
+
+test('sidebar automatic mapping merges existing destination sections, lets the source win leftover assignments and refuses identity conflicts', () => {
+  const state = sectionLayout()
+  state.customGroupsByScope['destination/org'] = { groups: [{ id: 'existing', name: 'Existing', mode: 'code' }], assignments: { 'code:existing': 'existing' }, order: { existing: ['code:existing'] } }
+  state.codeSidebarByScope['destination/org'] = { sections: [{ id: 'pinned', kind: 'pinned' }, { id: 'existing', kind: 'manual', members: ['code:existing'] }, { id: 'sessions', kind: 'sessions' }] }
+  const entries = [{ scope: 'account/org', from: 'code:one', to: 'code:one' }]
+  const plan = automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries)
+  const after = JSON.parse(plan.changes[0].after).state
+  assert.deepEqual(after.codeSidebarByScope['destination/org'].sections.map(section => section.id), ['pinned', 'existing', 'later', 'now', 'sessions'])
+  assert.deepEqual(after.customGroupsByScope['destination/org'].order.existing, ['code:existing'])
+  state.customGroupsByScope['destination/org'].assignments['code:one'] = 'existing'
+  state.customGroupsByScope['destination/org'].order.existing.push('code:one')
+  state.codeSidebarByScope['destination/org'].sections[1].members.push('code:one')
+  const leftover = JSON.parse(automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries).changes[0].after).state
+  assert.equal(leftover.customGroupsByScope['destination/org'].assignments['code:one'], 'now')
+  assert.deepEqual(leftover.customGroupsByScope['destination/org'].order, { existing: ['code:existing'], later: [], now: ['code:one'] })
+  const leftoverSections = leftover.codeSidebarByScope['destination/org'].sections
+  assert.deepEqual(leftoverSections.find(section => section.id === 'existing').members, ['code:existing'])
+  assert.deepEqual(leftoverSections.find(section => section.id === 'now').members, ['code:one'])
+  delete state.customGroupsByScope['destination/org'].assignments['code:one']
+  state.customGroupsByScope['destination/org'].order.existing.pop()
+  state.codeSidebarByScope['destination/org'].sections[1].members.pop()
+  state.customGroupsByScope['destination/org'].groups.push({ id: 'now', name: 'Changed', mode: 'code' })
+  assert.throws(() => automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries), error => error.code === 'SIDEBAR_CONFLICT')
+})
+
+test('sidebar automatic mapping joins a source section to the destination section with the same name instead of duplicating it', () => {
+  const state = sectionLayout()
+  state.customGroupsByScope['destination/org'] = { groups: [{ id: 'dest-now', name: ' now ', mode: 'code' }, { id: 'dest-later', name: 'Later today', mode: 'code' }], assignments: { 'code:kept': 'dest-now' }, order: { 'dest-now': ['code:kept'] }, orderedGroups: ['dest-now', 'dest-later'] }
+  state.codeSidebarByScope['destination/org'] = { sections: [{ id: 'pinned', kind: 'pinned' }, { id: 'dest-now', kind: 'manual', members: ['code:kept'] }, { id: 'dest-later', kind: 'manual', members: [] }, { id: 'sessions', kind: 'sessions' }] }
+  const entries = [{ scope: 'account/org', from: 'code:one', to: 'code:one' }, { scope: 'account/org', from: 'code:two', to: 'code:two' }]
+  const plan = automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', entries)
+  const target = JSON.parse(plan.changes[0].after).state.customGroupsByScope['destination/org']
+  assert.equal(plan.sectionsAdded, 1)
+  assert.deepEqual(target.groups.map(group => group.id), ['dest-now', 'dest-later', 'later'])
+  assert.deepEqual(target.assignments, { 'code:kept': 'dest-now', 'code:one': 'dest-now', 'code:two': 'later' })
+  assert.deepEqual(target.order['dest-now'], ['code:kept', 'code:one'])
+  const sections = JSON.parse(plan.changes[0].after).state.codeSidebarByScope['destination/org'].sections
+  assert.deepEqual(sections.map(section => section.id), ['pinned', 'dest-now', 'dest-later', 'later', 'sessions'])
+  assert.deepEqual(sections[1].members, ['code:kept', 'code:one'])
+})
+
+test('sidebar automatic mapping preserves empty Code groups, legacy mirrors and routine assignments', () => {
+  const state = sectionLayout()
+  state.customGroupsByScope['account/org'].groups.push({ id: 'empty-code', name: 'Empty Code', mode: 'code' })
+  state.customGroupsByScope['account/org'].assignments['scheduled-task:routine'] = 'now'
+  const snapshot = sectionFixture({}, { 'dframe-group-scopes': JSON.stringify(state.customGroupsByScope), 'dframe-code-sections': JSON.stringify(state.codeSidebarByScope) })
+  const entries = [{ scope: 'account/org', from: 'scheduled-task:routine', to: 'scheduled-task:routine' }]
+  const plan = automaticSectionPlan(snapshot, ['account/org'], 'destination/org', entries)
+  const groups = JSON.parse(plan.changes.find(change => change.key === 'dframe-group-scopes').after)['destination/org']
+  assert(groups.groups.some(group => group.id === 'empty-code'))
+  assert.equal(groups.assignments['scheduled-task:routine'], 'now')
+  assert.deepEqual(groups.order.now, ['scheduled-task:routine'])
+  assert.deepEqual(automaticSectionPlan(snapshot, ['account/org'], 'destination/org', []).changes, [])
+})
+
+async function sidebarMoveFixture({ destinationSections = true } = {}) {
+  const h = await home()
+  await h.write(SOURCE, [entry('user', 1, null, SOURCE)])
+  await h.record('P', SOURCE, rehomeRecord())
+  const scope = `${h.acct.P}/${h.org.P}`, destination = `${h.acct.T}/${h.org.T}`
+  const state = JSON.parse(JSON.stringify(sectionLayout()).replaceAll('account/org', scope).replaceAll('code:one', `code:local_${SOURCE}`))
+  // Claude only keeps sections its server knows, so a move needs the destination to have them already
+  if (destinationSections) {
+    const source = state.customGroupsByScope[scope], codeGroups = source.groups.filter(group => group.mode === 'code')
+    state.customGroupsByScope[destination] = { groups: structuredClone(codeGroups), assignments: {}, order: {}, orderedGroups: codeGroups.map(group => group.id) }
+    state.codeSidebarByScope[destination] = { ...structuredClone(state.codeSidebarByScope[scope]), sections: state.codeSidebarByScope[scope].sections.map(section => section.kind === 'manual' ? { ...structuredClone(section), members: [] } : structuredClone(section)) }
+  }
+  const f = await nativeSidebarFixture(state)
+  await mkdir(path.dirname(h.paths.sidebar), { recursive: true })
+  await rename(f.paths.sidebar, h.paths.sidebar)
+  f.paths.sidebar = h.paths.sidebar
+  const all = await accounts(h.paths)
+  return { ...h, f, scope, destination, from: all.find(account => account.account === h.acct.P), to: all.find(account => account.account === h.acct.T), state,
+    close: async () => { await f.close(); await fs.rm(h.root, { recursive: true, force: true }) } }
+}
+
+const readFixtureSidebar = async h => {
+  const store = await openSidebarStore(h.paths, { inspect: () => [] })
+  try { return await store.snapshot() } finally { await store.close() }
+}
+
+test('sidebar Move preserves real section storage automatically and Undo restores records and layout together', async () => {
+  const h = await sidebarMoveFixture()
+  try {
+    const before = await readFixtureSidebar(h)
+    const result = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(result.ok, true, result.reason ?? JSON.stringify(result))
+    assert.equal(result.receipt.sidebar.status, 'applied')
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), false)
+    const state = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.equal(state.customGroupsByScope[h.destination].assignments[`code:local_${SOURCE}`], 'now')
+    assert.deepEqual(state.customGroupsByScope[h.scope], h.state.customGroupsByScope[h.scope])
+    assert.equal(state.customGroupsByScope[h.destination].groups.some(group => group.mode === 'chat'), false)
+    assert.deepEqual(state.codeSidebarByScope[h.destination].sections.map(section => section.id), ['pinned', 'later', 'now', 'sessions'])
+    const undone = await undo(h.paths, { processes: [] })
+    assert(undone.dest, JSON.stringify(undone))
+    assert.equal(undone.receipt.sidebar.status, 'undone')
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+  } finally { await h.close() }
+})
+
+const existsFixture = file => stat(file).then(() => true, () => false)
+
+test('sidebar Move names the sections the destination lacks and moves nothing until they exist', async () => {
+  const h = await sidebarMoveFixture({ destinationSections: false })
+  try {
+    const before = await readFixtureSidebar(h)
+    const result = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'SIDEBAR_SECTIONS_MISSING')
+    assert.deepEqual(result.missing, ['Now'])
+    assert.match(result.reason, /Now/)
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+    assert.deepEqual(await readFixtureSidebar(h), before)
+  } finally { await h.close() }
+})
+
+test('sidebar Move requires explicit restart approval even for cold sessions and never moves them before shutdown', async () => {
+  const h = await sidebarMoveFixture()
+  let rows = [desktopFixture()[0]], time = 0
+  const commands = []
+  const io = { inspect: () => rows, now: () => time, wait: async ms => { time += ms }, command: async file => {
+    commands.push(path.basename(file))
+    rows = file.endsWith('osascript') ? [] : [{ ...desktopFixture()[0], pid: 800, desktopPid: 800, started: 'reopened' }]
+    return { status: 0 }
+  } }
+  try {
+    const sourceFile = path.join(h.from.dir, `local_${SOURCE}.json`), before = await readFile(sourceFile)
+    const proposed = await executeMove([h.from], h.to, h.paths, { io })
+    assert.equal(proposed.plan.sidebar, true)
+    assert.equal(proposed.plan.held.length, 1)
+    assert.deepEqual(commands, [])
+    assert.deepEqual(await readFile(sourceFile), before)
+    const refused = await executeMove([h.from], h.to, h.paths, { io, moveOnly: true })
+    assert.equal(refused.code, 'SIDEBAR_RESTART_REQUIRED')
+    assert.deepEqual(await readFile(sourceFile), before)
+    const moved = await executeMove([h.from], h.to, h.paths, { io, approve: proposed.plan.token })
+    assert.equal(moved.ok, true, moved.reason ?? JSON.stringify(moved))
+    assert.equal(moved.receipt.sidebar.status, 'applied')
+    assert.deepEqual(commands, ['osascript', 'open'])
+    const undoPlan = await undo(h.paths, { io })
+    assert.equal(undoPlan.plan.kind, 'undo')
+    const undone = await undo(h.paths, { io, approve: undoPlan.plan.token })
+    assert(undone.dest, JSON.stringify(undone))
+    assert.deepEqual(commands, ['osascript', 'open', 'osascript', 'open'])
+  } finally { await h.close() }
+})
+
+test('sidebar Move preflight rejects destination layout conflicts before moving any session record', async () => {
+  const h = await sidebarMoveFixture()
+  try {
+    const db = h.f.open(), current = JSON.parse(decodeSidebarString(await db.get(h.f.key('dframe-store'))))
+    current.state.customGroupsByScope[h.destination] = { groups: [{ id: 'now', name: 'Different name', mode: 'code' }], assignments: {}, order: {} }
+    await db.put(h.f.key('dframe-store'), encodeSidebarString(JSON.stringify(current))); await db.close()
+    const before = await readFile(path.join(h.from.dir, `local_${SOURCE}.json`))
+    await assert.rejects(executeMove([h.from], h.to, h.paths, { processes: [] }), error => error.code === 'SIDEBAR_CONFLICT')
+    assert.deepEqual(await readFile(path.join(h.from.dir, `local_${SOURCE}.json`)), before)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+  } finally { await h.close() }
+})
+
+async function interruptedSidebarMove(status) {
+  const h = await sidebarMoveFixture(), nativeWrite = fs.writeFile
+  let fail = true
+  fs.writeFile = async (file, data, ...args) => {
+    if (fail && String(file).includes('.sidebar.json.') && typeof data === 'string' && JSON.parse(data).status === status) { fail = false; throw new Error('synthetic sidebar interruption') }
+    return nativeWrite(file, data, ...args)
+  }
+  syncBuiltinESMExports()
+  try { await assert.rejects(executeMove([h.from], h.to, h.paths, { processes: [] }), /synthetic sidebar interruption/) }
+  finally { fs.writeFile = nativeWrite; syncBuiltinESMExports() }
+  return h
+}
+
+test('sidebar Finish recovers a committed database batch whose receipt acknowledgment was interrupted', async () => {
+  const h = await interruptedSidebarMove('applied')
+  try {
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), true)
+    const before = await readFixtureSidebar(h)
+    assert.equal(JSON.parse(before.stores['dframe-store']).state.customGroupsByScope[h.destination].assignments[`code:local_${SOURCE}`], 'now')
+    assert.equal((await sweep(h.paths, { processes: [] })).complete, false)
+    const blocked = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(blocked.deferred.mode, 'sidebar')
+    const finished = await finishWorkflow(h.paths, { processes: [] })
+    assert.equal(finished.ok, true, finished.reason)
+    assert.equal(finished.receipt.sidebar.status, 'applied')
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+    assert((await undo(h.paths, { processes: [] })).dest)
+  } finally { await h.close() }
+})
+
+test('sidebar Finish refuses edits made after an interrupted move instead of overwriting them', async () => {
+  const h = await interruptedSidebarMove('ready')
+  try {
+    const db = h.f.open(), raw = decodeSidebarString(await db.get(h.f.key('dframe-store'))), value = JSON.parse(raw)
+    value.state.customGroupsByScope[h.scope].groups[0].name = 'Later edited by user'
+    const edited = JSON.stringify(value)
+    await db.put(h.f.key('dframe-store'), encodeSidebarString(edited)); await db.close()
+    await assert.rejects(finishWorkflow(h.paths, { processes: [] }), error => error.code === 'SIDEBAR_CHANGED')
+    assert.equal((await readFixtureSidebar(h)).stores['dframe-store'], edited)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), true)
+  } finally { await h.close() }
+})
+
+test('sidebar Undo resumes layout restoration after session records were already restored', async () => {
+  const h = await sidebarMoveFixture(), { ClassicLevel } = await import('classic-level')
+  const batch = ClassicLevel.prototype.batch
+  let fail = true
+  try {
+    const before = await readFixtureSidebar(h)
+    const moved = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(moved.ok, true)
+    ClassicLevel.prototype.batch = function(operations, ...args) {
+      if (fail && operations.some(row => row.key?.equals(h.f.key('dframe-store')))) { fail = false; return Promise.reject(new Error('synthetic layout undo interruption')) }
+      return batch.call(this, operations, ...args)
+    }
+    await assert.rejects(undo(h.paths, { processes: [] }), /synthetic layout undo interruption/)
+    ClassicLevel.prototype.batch = batch
+    assert.equal(await existsFixture(path.join(h.from.dir, `local_${SOURCE}.json`)), true)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), false)
+    const finished = await finishWorkflow(h.paths, { processes: [] })
+    assert.equal(finished.ok, true)
+    assert(finished.dest)
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+  } finally { ClassicLevel.prototype.batch = batch; await h.close() }
+})
+
+test('sidebar bundled runtime opens a disposable database without the source installation', async () => {
+  const root = await fs.realpath(await mkdtemp(path.join(os.tmpdir(), 'ct-sidebar-runtime-')))
+  try {
+    await writeFile(path.join(root, 'package.json'), JSON.stringify({ type: 'module' }))
+    await bundleSidebarRuntime(root)
+    const script = path.join(root, 'verify.mjs')
+    await writeFile(script, `import { ClassicLevel } from 'classic-level'; const db = new ClassicLevel(new URL('./db', import.meta.url).pathname); await db.put('key', 'value'); if (await db.get('key') !== 'value') throw new Error('runtime mismatch'); await db.close();`)
+    const result = spawnSync(process.execPath, [script], { encoding: 'utf8', cwd: root, env: { ...process.env, HOME: root } })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(await existsFixture(path.join(root, 'node_modules/classic-level/prebuilds')), true)
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('sidebar Undo does not report a completed move recovery as an actual Undo', async () => {
+  const h = await interruptedSidebarMove('ready')
+  try {
+    const result = await undo(h.paths, { processes: [] })
+    assert.equal(result.recoveryRequired, true)
+    assert.equal(result.reconciled.title, 'Sidebar recovery completed')
+    assert.equal(result.dest, undefined)
+    assert.equal(await existsFixture(path.join(h.to.dir, `local_${SOURCE}.json`)), true)
+    assert((await undo(h.paths, { processes: [] })).dest)
+  } finally { await h.close() }
+})
+
+test('sidebar menubar distinguishes section recovery from pending session moves and hides the unsafe move-only choice', async () => {
+  const root = await fs.realpath(await mkdtemp(path.join(os.tmpdir(), 'ct-sidebar-swift-')))
+  try {
+    const source = await swiftFixtureSource() + String.raw`
+@main
+struct SidebarChecks {
+    @MainActor static func main() throws {
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let rows = #"[{"account":"source","org":"org","label":"Example","pending":"sidebar","pendingState":"sidebar","pendingAction":"restart","signedIn":true}]"#
+        let model = Model(demo: try JSONDecoder().decode([Account].self, from: Data(rows.utf8)))
+        precondition(model.pendingReady)
+        precondition(model.pendingButtonTitle == "Restart Claude and restore sections")
+        precondition(model.pendingPrompt.contains("Sidebar sections still need restoration"))
+        let plan = try JSONDecoder().decode(Event.self, from: Data(#"{"kind":"move","sidebar":true,"heldCount":1,"affected":[]}"#.utf8))
+        let prompt = RestartPrompt(plan: plan)
+        precondition(prompt.body.contains("Sidebar sections will be preserved"))
+        precondition(prompt.alert().buttons.map(\.title) == ["Restart and move", "Cancel"])
+        let finish = try JSONDecoder().decode(Event.self, from: Data(#"{"kind":"sidebar","sidebar":true,"affected":[]}"#.utf8))
+        precondition(RestartPrompt(plan: finish).confirm == "Restart and restore sections")
+        let disabled = Model(demo: [])
+        disabled.config = Config(node: "/fixture/node", script: "/fixture/transplant.js")
+        fetches = []
+        disabled.checkForUpdate()
+        precondition(fetches.count == 1)
+        fetches[0]("99.0.0")
+        disabled.config = Config(node: "/fixture/node", script: "/fixture/transplant.js", disableUpstreamUpdates: true)
+        disabled.update()
+        precondition(launches.isEmpty)
+        fetches = []
+        disabled.checkForUpdate()
+        precondition(fetches.isEmpty)
+    }
+}
+`
+    const file = path.join(root, 'sidebar.swift'), binary = path.join(root, 'sidebar')
+    await writeFile(file, source)
+    await promisify(execFile)('swiftc', ['-parse-as-library', file, '-o', binary])
+    await promisify(execFile)(binary, [], { env: { ...process.env, HOME: root } })
+  } finally { await fs.rm(root, { recursive: true, force: true }) }
+})
+
+test('sidebar CLI preserves sections during a normal Move and restores them through Undo', async () => {
+  const h = await sidebarMoveFixture(), setup = processSetup({ list: '', commands: '' })
+  try {
+    const before = await readFixtureSidebar(h)
+    const result = await cli(h.root, ['--from', `${h.from.account} ${h.from.org}`, '--to', `${h.to.account} ${h.to.org}`, '--json'], setup)
+    assert.equal(result.code, 0, result.stderr || result.stdout)
+    assert.equal(lines(result.stdout).find(event => event.done)?.ok, true)
+    assert.equal(JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state.customGroupsByScope[h.destination].assignments[`code:local_${SOURCE}`], 'now')
+    const undone = await cli(h.root, ['undo', '--json'], setup)
+    assert.equal(undone.code, 0, undone.stderr || undone.stdout)
+    assert(lines(undone.stdout).some(event => event.undone))
+    assert.deepEqual(await readFixtureSidebar(h), before)
+  } finally { await h.close() }
+})
+
+test('sidebar CLI exposes interrupted layout work as a pending Finish action and recovers it', async () => {
+  const h = await interruptedSidebarMove('applied'), setup = processSetup({ list: '', commands: '' })
+  try {
+    const result = await cli(h.root, ['accounts', '--json'], setup)
+    assert.equal(result.code, 0, result.stderr)
+    const source = JSON.parse(result.stdout).find(account => account.account === h.acct.P)
+    assert.equal(source.pending, 'sidebar')
+    assert.equal(source.pendingState, 'sidebar')
+    assert.equal(source.pendingAction, 'finish')
+    assert.equal(source.receiptDone, null)
+    const finished = await cli(h.root, ['finish', '--json'], setup)
+    assert.equal(finished.code, 0, finished.stderr || finished.stdout)
+    assert(lines(finished.stdout).some(event => event.done && event.ok))
+    assert.equal(await existsFixture(path.join(h.paths.state, 'sidebar-pending.json')), false)
+  } finally { await h.close() }
+})
+
+test('sidebar automatic mapping keeps pinned positions when a richer destination has a different record id', () => {
+  const plan = automaticSectionPlan(sectionFixture(sectionLayout()), ['account/org'], 'destination/org', [{ scope: 'account/org', from: 'code:one', to: 'code:another' }])
+  const state = JSON.parse(plan.changes.find(change => change.key === 'dframe-store').after).state
+  assert.deepEqual(state.navPinnedIds, ['code:one', 'code:another'])
+})
+
+test('sidebar automatic mapping leaves explicit Chat groups untouched even when they contain stale Code assignments', () => {
+  const state = sectionLayout(), source = state.customGroupsByScope['account/org']
+  source.assignments['code:stale'] = 'empty'
+  const plan = automaticSectionPlan(sectionFixture(state), ['account/org'], 'destination/org', [{ scope: 'account/org', from: 'code:stale', to: 'code:stale' }, { scope: 'account/org', from: 'code:one', to: 'code:one' }])
+  const target = JSON.parse(plan.changes[0].after).state.customGroupsByScope['destination/org']
+  assert.equal(target.groups.some(group => group.id === 'empty'), false)
+  assert.equal(Object.hasOwn(target.assignments, 'code:stale'), false)
+})
+
+test('sidebar native store refuses legacy sections whose main layout store is missing', async () => {
+  const f = await nativeSidebarFixture({})
+  let store
+  try {
+    const db = f.open()
+    await db.del(f.key('dframe-store'))
+    await db.put(f.key('dframe-group-scopes'), encodeSidebarString('{}'))
+    await db.close()
+    store = await openSidebarStore(f.paths, { inspect: () => [] })
+    await assert.rejects(store.snapshot(), /main layout store is missing/)
+  } finally { await store?.close(); await f.close() }
+})
+
+test('sidebar automatic Undo preserves unrelated preference edits while refusing affected section edits', async () => {
+  const h = await sidebarMoveFixture()
+  try {
+    const before = await readFixtureSidebar(h)
+    const moved = await executeMove([h.from], h.to, h.paths, { processes: [] })
+    assert.equal(moved.ok, true)
+    const db = h.f.open(), value = JSON.parse(decodeSidebarString(await db.get(h.f.key('dframe-store'))))
+    value.state.interfaceFont = 'system'
+    value.state.sidebarWidth = 411
+    const changed = JSON.stringify(value)
+    const raw = encodeSidebarString(changed), size = encodeSidebarString('dframe-store').length + raw.length
+    await db.batch([{ type: 'put', key: h.f.key('dframe-store'), value: raw }, { type: 'put', key: Buffer.from('META:https://claude.ai'), value: Buffer.concat([Buffer.from([8, 1, 16]), fixtureVarint(size)]) }]); await db.close()
+    const result = await undo(h.paths, { processes: [] })
+    assert(result.dest, JSON.stringify(result))
+    const after = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.equal(after.interfaceFont, 'system')
+    assert.equal(after.sidebarWidth, 411)
+    assert.deepEqual(after.customGroupsByScope, JSON.parse(before.stores['dframe-store']).state.customGroupsByScope)
+  } finally { await h.close() }
+})
+
+test('sidebar automatic write recovery accepts serialization changes without losing unrelated preferences', () => {
+  const before = sectionFixture({ interfaceFont: 'original' }), source = sectionFixture(sectionLayout()), plan = sectionPlan(source, before)
+  const state = JSON.parse(plan.changes[0].after).state
+  state.interfaceFont = 'system'
+  const current = sectionFixture(state)
+  const recovered = rebaseSidebarPlan(plan, current, { recover: true })
+  assert.equal(recovered.alreadyApplied, true)
+  const undo = rebaseSidebarPlan(plan, current, { undo: true })
+  assert.equal(JSON.parse(undo.plan.changes[0].after).state.interfaceFont, 'system')
+  state.codeSidebarByScope['account/org'].sections[1].collapsed = false
+  assert.throws(() => rebaseSidebarPlan(plan, sectionFixture(state), { undo: true }), error => error.code === 'SIDEBAR_CHANGED')
+})
+
+test('sidebar continuation keeps the prior recovery artifact intact if its new pending marker cannot be saved', async () => {
+  const h = await sidebarMoveFixture(), second = id(8210), nativeWrite = fs.writeFile
+  let rows = desktopFixture(second), quits = 0, time = 0
+  const external = { pid: 900, ppid: 1, started: 'external', executable: '/tmp/claude', ids: [second], worker: true, desktopPid: null }
+  const io = { inspect: () => rows, now: () => time, wait: async ms => { time += ms }, command: async file => {
+    if (file.endsWith('osascript')) { quits++; rows = quits === 1 ? [external] : [] }
+    else rows = [{ ...desktopFixture()[0], pid: 500 + quits * 100, desktopPid: 500 + quits * 100, started: `app-${quits}` }, ...(quits === 1 ? [external] : [])]
+    return { status: 0 }
+  } }
+  try {
+    await h.write(second, [entry('user', 2, null, second)])
+    await h.record('P', second, rehomeRecord())
+    const db = h.f.open(), value = JSON.parse(decodeSidebarString(await db.get(h.f.key('dframe-store'))))
+    value.state.customGroupsByScope[h.scope].assignments[`code:local_${second}`] = 'now'
+    value.state.customGroupsByScope[h.scope].order.now.push(`code:local_${second}`)
+    value.state.codeSidebarByScope[h.scope].sections.find(section => section.id === 'now').members.push(`code:local_${second}`)
+    const bytes = encodeSidebarString(JSON.stringify(value)), size = encodeSidebarString('dframe-store').length + bytes.length
+    await db.batch([{ type: 'put', key: h.f.key('dframe-store'), value: bytes }, { type: 'put', key: Buffer.from('META:https://claude.ai'), value: Buffer.concat([Buffer.from([8, 1, 16]), fixtureVarint(size)]) }]); await db.close()
+    const all = await accounts(h.paths), from = all.find(account => account.account === h.acct.P)
+    const proposed = await executeMove([from], h.to, h.paths, { io })
+    const first = await executeMove([from], h.to, h.paths, { io, approve: proposed.plan.token })
+    assert.equal(first.ok, true, first.reason ?? JSON.stringify(first))
+    assert.equal(first.receipt.held.length, 1)
+    const artifact = path.join(h.paths.state, first.receipt.sidebar.artifact), artifactBefore = await readFile(artifact)
+    rows = rows.filter(row => row.executable.endsWith('/MacOS/Claude'))
+    const next = await finishWorkflow(h.paths, { io })
+    assert(next.plan)
+    let fail = true
+    fs.writeFile = async (file, data, ...args) => {
+      if (fail && path.basename(String(file)).startsWith('sidebar-pending.json.')) { fail = false; throw new Error('synthetic pending marker failure') }
+      return nativeWrite(file, data, ...args)
+    }
+    syncBuiltinESMExports()
+    const refused = await finishWorkflow(h.paths, { io, approve: next.plan.token })
+    fs.writeFile = nativeWrite; syncBuiltinESMExports()
+    assert.equal(refused.ok, false)
+    assert.deepEqual(await readFile(artifact), artifactBefore)
+    const retry = await finishWorkflow(h.paths, { io })
+    assert(retry.plan)
+    const completed = await finishWorkflow(h.paths, { io, approve: retry.plan.token })
+    assert.equal(completed.ok, true, completed.reason ?? JSON.stringify(completed))
+    assert.equal(completed.receipt.sessions.length, 2)
+    const layoutAfter = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.deepEqual(layoutAfter.customGroupsByScope[h.destination].order.now, [`code:local_${SOURCE}`, `code:local_${second}`])
+  } finally { fs.writeFile = nativeWrite; syncBuiltinESMExports(); await h.close() }
+})
+
+test('sidebar Move and Undo preserve routine assignments only with a complete transferred task family', async () => {
+  const h = await taskFamilyFixture(false), scope = `${h.acct.P}/${h.org.P}`, destination = `${h.acct.T}/${h.org.T}`
+  const refs = ['scheduled-task:task_0', 'scheduled-task:task_1', `code:local_${SOURCE}`, `code:local_${h.run}`, `code:local_${h.second}`]
+  const state = {
+    customGroupsByScope: { [scope]: { groups: [{ id: 'routine-group', name: 'Routine work', mode: 'code' }], assignments: Object.fromEntries(refs.map(ref => [ref, 'routine-group'])), order: { 'routine-group': refs } },
+      [destination]: { groups: [{ id: 'routine-group', name: 'Routine work', mode: 'code' }], assignments: {}, order: {} } },
+    codeSidebarByScope: { [scope]: { sections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'routine-group', kind: 'manual', name: 'Routine work', members: refs, order: 1, collapsed: true }, { id: 'sessions', kind: 'sessions', order: 2 }] },
+      [destination]: { sections: [{ id: 'pinned', kind: 'pinned', order: 0 }, { id: 'routine-group', kind: 'manual', name: 'Routine work', members: [], order: 1, collapsed: true }, { id: 'sessions', kind: 'sessions', order: 2 }] } }
+  }
+  const f = await nativeSidebarFixture(state)
+  try {
+    await mkdir(path.dirname(h.paths.sidebar), { recursive: true }); await rename(f.paths.sidebar, h.paths.sidebar); f.paths.sidebar = h.paths.sidebar
+    const before = await readFixtureSidebar(h), { from, to } = await h.selection()
+    const moved = await executeMove([from], to, h.paths, { processes: [] })
+    assert.equal(moved.ok, true, moved.reason ?? JSON.stringify(moved))
+    assert.equal(moved.receipt.taskTransfers.length, 1)
+    const after = JSON.parse((await readFixtureSidebar(h)).stores['dframe-store']).state
+    assert.deepEqual(after.customGroupsByScope[destination].order['routine-group'], refs)
+    assert.equal(after.customGroupsByScope[destination].assignments['scheduled-task:task_0'], 'routine-group')
+    assert((await undo(h.paths, { processes: [] })).dest)
+    assert.deepEqual(await readFixtureSidebar(h), before)
+    assert.deepEqual(JSON.parse(await readFile(h.sourceFile)), h.sourceRegistry)
+  } finally { await f.close(); await fs.rm(h.root, { recursive: true, force: true }) }
 })

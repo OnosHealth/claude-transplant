@@ -3,8 +3,9 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { spawn, spawnSync } from 'node:child_process'
 import { createDecipheriv, createHash, pbkdf2Sync, randomUUID } from 'node:crypto'
 import { constants, createReadStream, readFileSync, readdirSync, realpathSync } from 'node:fs'
-import { copyFile, link, lstat, mkdir, mkdtemp, open, readdir, readFile as readBytes, readlink, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readFile as readBytes, readlink, realpath, rename, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
+import { createRequire, isBuiltin } from 'node:module'
 import path from 'node:path'
 import readline from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -34,9 +35,10 @@ const productive = () => localActivity.getStore()?.progress()
 const readFile = async (...args) => { const data = await readBytes(...args); productive(); return data }
 const LABEL = 'io.github.vitaliyhayda.claude-transplant'
 const SEMANTIC_VERSION = 3
-const CACHE_VERSION = 13
+const CACHE_VERSION = 14
 const ARTIFACT_BYTES = 512 * 1024 * 1024
 const ARTIFACT_LINE_BYTES = 16 * 1024 * 1024
+export const TORN_RECORD_LIMIT = Object.freeze({ pieces: 8192, bytes: 16 * 1024 * 1024 })
 const RESTART_LOG_BYTES = 1024 * 1024
 const RUNTIME_KEYS = ['slug', 'promptId', 'parentUuid', 'version', 'cwd', 'gitBranch']
 const MESSAGE_RUNTIME_KEYS = ['id', 'usage', 'diagnostics', 'stop_reason', 'stop_sequence', 'stop_details']
@@ -52,6 +54,7 @@ const HELP = `claude-transplant   move Claude Code history between accounts
   claude-transplant undo        restore source entries and task registrations, with restart approval if needed
   claude-transplant finish      recover interrupted transfers, finish held records or active-source cloud work
   claude-transplant keep-local  cancel held work and cloud checks, keep completed moves
+  claude-transplant sections    back up, preview and restore custom sidebar layouts
   claude-transplant accounts    list accounts
   claude-transplant restart     plan an explicit Desktop restart
   claude-transplant sweep       verify placed metadata and retry the active pending source
@@ -167,6 +170,7 @@ const cloudCancelToken = (file, check) => sha(stable({ file, account: check.acco
 export function pendingPresentation(receipt, source, account, mode, table = [], scheduler = false, timeouts = new Map(), identity = null) {
   const empty = { pendingState: null, pendingAction: null, pendingCount: null, pendingAutomatic: false }
   if (!source) return empty
+  if (mode === 'sidebar') return { ...empty, pendingState: 'sidebar', pendingAction: table.some(row => desktopExecutable(row.executable)) ? 'restart' : 'finish', pendingAutomatic: false }
   if (mode === 'partial') return { ...empty, pendingState: 'partial', pendingAction: 'blocked', pendingCount: receiptSummary(receipt).notMoved.filter(row => sameAccount(row, source)).length }
   if (mode === 'recovery') return { ...empty, pendingState: 'interrupted', pendingAction: 'finish' }
   if (mode === 'undo') return { ...empty, pendingState: receipt.remoteUndoing?.length ? 'undo-login' : 'undo', pendingAction: receipt.remoteUndoing?.length && !account.signedIn ? 'sign-in' : 'finish', pendingPartial: (receipt.remoteUndoing?.length ?? 0) < (receipt.remote?.length ?? 0) }
@@ -371,6 +375,7 @@ export async function restartPlan(inv, paths, table = processTable(paths.claudeA
       if (related) added = add(source, source, related.workers) || added
     }
   }
+  if (inv?.sidebar) for (const source of [...inv.move, ...inv.there]) add(source, source, matching(source))
   if (inv && !held.length) return null
   const known = all.flatMap((account) => account.sessions.map((session) => ({ ...session, account })))
   const current = await signedIn(paths, table)
@@ -387,7 +392,7 @@ export async function restartPlan(inv, paths, table = processTable(paths.claudeA
   })
   const selected = new Set(held.flatMap((row) => row.workers.map(processIdentity)))
   const members = table.filter((row) => row.desktopPid === desktop.pid).map(({ pid, started }) => ({ pid, started }))
-  return { app: path.resolve(desktop.executable, '../../..'), desktop: { pid: desktop.pid, started: desktop.started }, members, held, affected,
+  return { ...(inv?.sidebar ? { sidebar: true } : {}), app: path.resolve(desktop.executable, '../../..'), desktop: { pid: desktop.pid, started: desktop.started }, members, held, affected,
     interrupts: affected.filter((row, index) => !owned[index].workers.some(worker => selected.has(processIdentity(worker)))), fingerprint: restartFingerprint(desktop, table) }
 }
 
@@ -486,7 +491,7 @@ export async function withDesktopRestart(plan, paths, work, report = () => {}, i
   const state = { at: stamp(), attemptId: randomUUID(), requestedAt: new Date().toISOString(), app: paths.claudeApp, desktop: plan.desktop, held: plan.held,
     outcome: 'closing' }
   const origin = plan.receiptFile ?? (plan.selection ? path.join(paths.state, `${state.at}.json`) : null)
-  const kind = plan.kind === 'undo' ? 'undo' : plan.resume || ['finish', 'recover'].includes(plan.kind) ? 'finish' : plan.kind === 'move' ? 'move' : 'restart'
+  const kind = plan.kind === 'undo' ? 'undo' : plan.resume || ['finish', 'recover', 'sidebar'].includes(plan.kind) ? 'finish' : plan.kind === 'move' ? 'move' : 'restart'
   const diagnostic = (event, extra = {}) => appendRestartEvent(paths, { event, kind, attemptId: state.attemptId, at: new Date().toISOString(),
     receiptId: restartReceiptId(paths, origin), planNonce: UUID.test(plan.nonce ?? '') ? plan.nonce : null,
     selectionId: plan.selection ? sha(stable(plan.selection)) : null, elapsedMs: Math.max(0, Math.round(now() - started)),
@@ -581,6 +586,7 @@ export function layout(home = os.homedir()) {
     desktop: path.join(support, 'Claude/config.json'),
     logs: path.join(home, 'Library/Logs/Claude'),
     cookies: path.join(support, 'Claude/Cookies'),
+    sidebar: path.join(support, 'Claude/Local Storage/leveldb'),
     claudeApp: '/Applications/Claude.app',
     pool: path.join(home, '.claude/projects'),
     login: path.join(home, '.claude.json'),
@@ -924,11 +930,15 @@ async function logins(paths) {
   const emails = new Map()
   const orgs = new Map()
   const pairs = new Map()
+  const confirmed = new Set()
   const take = async (file) => {
     const a = (await readJson(file).catch(() => ({}))).oauthAccount
     if (a?.accountUuid && a.emailAddress) emails.set(a.accountUuid, a.emailAddress)
     if (a?.organizationUuid && a.organizationName) orgs.set(a.organizationUuid, a.organizationType && !/team|enterprise/.test(a.organizationType) ? 'Personal' : a.organizationName)
-    if (UUID.test(a?.accountUuid ?? '') && UUID.test(a?.organizationUuid ?? '')) pairs.set(`${a.accountUuid}/${a.organizationUuid}`, { account: a.accountUuid, org: a.organizationUuid })
+    if (UUID.test(a?.accountUuid ?? '') && UUID.test(a?.organizationUuid ?? '')) {
+      pairs.set(`${a.accountUuid}/${a.organizationUuid}`, { account: a.accountUuid, org: a.organizationUuid })
+      confirmed.add(`${a.accountUuid}/${a.organizationUuid}`.toLowerCase())
+    }
   }
   for (const e of await readdir(paths.home, { withFileTypes: true }).catch(() => [])) {
     if (e.name.startsWith('.claude')) await take(e.isDirectory() ? path.join(paths.home, e.name, '.claude.json') : path.join(paths.home, e.name))
@@ -946,7 +956,73 @@ async function logins(paths) {
       if (r.emailAddress) emails.set(account, r.emailAddress)
     }
   }
-  return { emails, orgs, pairs }
+  const learned = await learnedLogins(paths)
+  for (const [account, email] of Object.entries(learned.emails)) if (!emails.has(account)) emails.set(account, email)
+  for (const [org, name] of Object.entries(learned.orgs)) if (!orgs.has(org)) orgs.set(org, name)
+  const members = new Map(Object.entries(learned.members).map(([account, { orgs }]) => [account, new Set(orgs)]))
+  return { emails, orgs, pairs, confirmed, members }
+}
+
+// On an account switch Desktop opens the new organization a second or two before it changes the account, and that
+// moment leaves a folder for the old account inside the new organization. Desktop never shows sessions there.
+function strayFolders({ orgs, confirmed, members }, current) {
+  const owners = new Map()
+  const own = (account, org) => owners.set(org, new Set([...(owners.get(org) ?? []), account]))
+  for (const [account, list] of members) for (const org of list) own(account, org)
+  for (const pair of confirmed) own(...pair.split('/'))
+  return (account, org) => {
+    if (confirmed.has(`${account}/${org}`) || (current.state === 'known' && current.account === account && current.org === org)) return false
+    if (members.has(account)) return !members.get(account).has(org)
+    return orgs.get(org) === 'Personal' && [...(owners.get(org) ?? [])].some(other => other !== account)
+  }
+}
+
+const idleStray = row => row.stray && !row.sessions.length && !row.unreadable.length && !(row.taskSessions.registry?.scheduledTasks ?? []).length
+const STRAY_TARGET = 'is a folder Claude Desktop left behind during a sign-in switch, and Desktop never shows sessions there. Pick another destination'
+
+const loginFile = paths => path.join(paths.state, 'logins.json')
+const learnedLogins = async paths => {
+  const value = await readJson(loginFile(paths)).catch(() => null)
+  const valid = (object, check) => Object.fromEntries(Object.entries(object ?? {}).filter(([id, item]) => UUID.test(id) && check(item)))
+  return { emails: valid(value?.emails, item => typeof item === 'string' && item.includes('@')), orgs: valid(value?.orgs, item => typeof item === 'string' && item.length > 0), tried: valid(value?.tried, Number.isFinite),
+    members: valid(value?.members, item => Array.isArray(item?.orgs) && item.orgs.every(org => UUID.test(org)) && Number.isFinite(item.at)) }
+}
+
+export async function learnDesktopLogin(paths, io = {}) {
+  const account = String((await readJson(paths.desktop).catch(() => ({}))).lastKnownAccountUuid ?? '').toLowerCase()
+  const store = await learnedLogins(paths), cookies = (await stat(paths.cookies).catch(() => null))?.mtimeMs
+  if (!UUID.test(account) || cookies === undefined || store.tried[account] === cookies) return null
+  const known = await logins(paths)
+  const folders = await dirs(path.join(paths.records, account))
+  const unnamed = folders.filter(org => !known.orgs.has(org))
+  const learnedAt = store.members[account]?.at ?? 0, unconfirmed = []
+  for (const org of folders) {
+    if (known.confirmed.has(`${account}/${org}`) || store.members[account]?.orgs.includes(org)) continue
+    const folder = await stat(path.join(paths.records, account, org)).catch(() => null)
+    if (folder && (folder.birthtimeMs || folder.mtimeMs) > learnedAt) unconfirmed.push(org)
+  }
+  if (known.emails.has(account) && !unnamed.length && !unconfirmed.length) return null
+  let email = null, membership = false
+  try {
+    const { headers } = await desktopHeaders(paths, io)
+    const response = await fetch('https://claude.ai/api/account', { headers, redirect: 'error', signal: AbortSignal.timeout(10_000) })
+    const body = response.ok ? await response.json() : null
+    if (String(body?.uuid ?? '').toLowerCase() === account) {
+      if (/^[^\s@]+@[^\s@]+$/.test(body.email_address ?? '')) email = store.emails[account] = body.email_address
+      const orgs = []
+      for (const { organization: org } of Array.isArray(body.memberships) ? body.memberships : []) {
+        if (!UUID.test(org?.uuid ?? '')) continue
+        orgs.push(org.uuid.toLowerCase())
+        if (typeof org.name !== 'string' || !org.name) continue
+        store.orgs[org.uuid.toLowerCase()] = /team|enterprise/.test(org.raven_type ?? '') || org.capabilities?.includes?.('raven') ? org.name : 'Personal'
+      }
+      if (orgs.length) { store.members[account] = { orgs, at: Date.now() }; membership = true }
+    }
+  } catch {}
+  if ((email || known.emails.has(account)) && unnamed.every(org => store.orgs[org]) && (!unconfirmed.length || membership)) delete store.tried[account]
+  else store.tried[account] = cookies
+  await mkdir(paths.state, { recursive: true }).then(() => saveJson(loginFile(paths), store)).catch(() => {})
+  return email
 }
 
 function ago(ms) {
@@ -1102,24 +1178,29 @@ const remoteId = (id) => {
   try { return wireRemoteId(id) } catch { return null }
 }
 
+async function desktopHeaders(paths, io = {}) {
+  const cookies = io.cookies ?? desktopCookies(paths)
+  return {
+    cookies,
+    headers: {
+      accept: 'application/json',
+      cookie: [...cookies].map(([name, value]) => `${name}=${value}`).join('; '),
+      origin: 'https://claude.ai',
+      referer: 'https://claude.ai/',
+      'user-agent': io.userAgent ?? await desktopUserAgent(paths),
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': 'oauth-2025-04-20'
+    }
+  }
+}
+
 export async function cloudClient(paths, expected = null, io = {}) {
   const memory = io.memory ?? operationMemory()
   const current = io.active ?? await signedIn(paths)
   if (current.state === 'logged-out') throw new Error('Claude Desktop is signed out')
   if (expected && current.state === 'known' && !sameLogin(expected, current)) throw new Error(`sign Claude Desktop into ${loginLabel(expected)}`)
   const selected = expected ?? (current.state === 'known' ? current : null)
-  const cookies = io.cookies ?? desktopCookies(paths)
-  const cookie = [...cookies].map(([name, value]) => `${name}=${value}`).join('; ')
-  const userAgent = io.userAgent ?? await desktopUserAgent(paths)
-  const baseHeaders = {
-    accept: 'application/json',
-    cookie,
-    origin: 'https://claude.ai',
-    referer: 'https://claude.ai/',
-    'user-agent': userAgent,
-    'anthropic-version': '2023-06-01',
-    'anthropic-beta': 'oauth-2025-04-20'
-  }
+  const { cookies, headers: baseHeaders } = await desktopHeaders(paths, io)
   const raw = async (endpoint, options = {}, org = null) => {
     memory.check()
     const response = await fetch(`https://claude.ai${endpoint}`, {
@@ -1212,8 +1293,9 @@ const desktopSession = (file, record) => ({
 })
 
 export async function accounts(paths, processes = null) {
-  const { emails, orgs, pairs } = await logins(paths)
+  const identities = await logins(paths), { emails, orgs, pairs } = identities
   const cur = await signedIn(paths, processes)
+  const stray = strayFolders(identities, cur)
   const out = []
   const stored = await records(paths.records)
   const known = [...pairs.values()].filter((pair) => !stored.some((row) => sameAccount(row, pair))).map(({ account, org }) => ({ account, org, dir: path.join(paths.records, account, org), files: [] }))
@@ -1232,10 +1314,11 @@ export async function accounts(paths, processes = null) {
     let scheduled = new Set()
     let taskError = null
     try { scheduled = await taskSessions(taskFile) } catch (error) { taskError = error.message }
-    const label = `${email ?? short(account)} · ${orgName ?? short(org)}`
+    const leftover = stray(account, org)
+    const label = `${email ?? short(account)} · ${orgName ?? short(org)}${leftover ? ' (stray)' : ''}`
     const base = sessions.length ? `${sessions.length} | ${ago(activeAt)} | ${mode(sessions.map((s) => path.basename(s.cwd)))}` : '0 | -'
     const stats = `${base}${unreadable.length ? ` | ${unreadable.length} unreadable` : ''}${taskError ? ' | task registry unreadable' : ''}`
-    out.push({ account, org, dir, email, orgName, sessions, allSessions: sessions, unreadable, taskFile, taskSessions: scheduled, taskError, activeAt, focusedAt: Math.max(0, ...sessions.map((s) => s.focusedAt)), label, stats, active: false, signedIn: sameLogin({ account }, cur), identityState: cur.state })
+    out.push({ account, org, dir, email, orgName, sessions, allSessions: sessions, unreadable, taskFile, taskSessions: scheduled, taskError, activeAt, focusedAt: Math.max(0, ...sessions.map((s) => s.focusedAt)), label, stats, active: false, signedIn: sameLogin({ account }, cur), identityState: cur.state, stray: leftover })
   }
   const sessions = out.flatMap(account => account.sessions)
   const claims = Map.groupBy(sessions.flatMap(session => [...new Set([session.id, ...priorSessions(session.record)])]), id => id)
@@ -1266,21 +1349,77 @@ const locate = (index, id, cwd = '') => {
   return paths.length === 1 ? paths[0] : paths.find((p) => path.basename(path.dirname(p)) === cwd.replace(/[^A-Za-z0-9]/g, '-')) ?? null
 }
 
+export function transcriptRecords(consume, reject = () => {}, check = () => {}) {
+  let lines = [], next = 0, bytes = 0
+  const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  const openString = (text, quoted = false) => {
+    let escaped = false
+    for (const character of text) {
+      if (escaped) escaped = false
+      else if (quoted && character === '\\') escaped = true
+      else if (character === '"') quoted = !quoted
+    }
+    return quoted && !escaped
+  }
+  const drain = (final = false) => {
+    let first = 0
+    const discard = () => { reject(lines[first].text, lines[first].end); next = ++first; bytes = 0 }
+    while (first < lines.length) {
+      const start = lines[first]
+      if (next === first) {
+        if (!start.trimmed || start.valid) {
+          if (start.valid) consume(start.value, start.end)
+          next = ++first
+          continue
+        }
+        if (!start.trimmed.startsWith('{') || start.bytes > TORN_RECORD_LIMIT.bytes || !openString(start.text)) { discard(); continue }
+        bytes = start.bytes
+        next++
+      }
+      if (next === lines.length) {
+        if (!final) break
+        discard()
+        continue
+      }
+      const piece = lines[next]
+      if (piece.boundary || next - first >= TORN_RECORD_LIMIT.pieces || bytes + 3 + piece.bytes > TORN_RECORD_LIMIT.bytes) { discard(); continue }
+      bytes += 3 + piece.bytes
+      next++
+      if (piece.trimmed.endsWith('}')) {
+        check(bytes)
+        let value
+        try { value = JSON.parse(lines.slice(first, next).map(line => line.text).join('\u2028')) } catch {}
+        if (object(value)) { consume(value, piece.end); first = next; bytes = 0; continue }
+      }
+      if (!openString(piece.text, true)) discard()
+    }
+    if (first) { lines = lines.slice(first); next -= first }
+  }
+  return {
+    write(text, end) {
+      text = text.replace(/\r$/, '')
+      const trimmed = text.trim()
+      let value, valid = false
+      if (trimmed) { try { value = JSON.parse(trimmed); valid = true } catch {} }
+      lines.push({ text, trimmed, value, valid, end, bytes: Buffer.byteLength(text), boundary: valid && object(value) && Object.keys(value).length > 0 })
+      drain()
+    },
+    end: () => drain(true)
+  }
+}
+
 export async function scan(file) {
   const raw = await readFile(file, 'utf8')
   const ids = []
   const forked = new Map()
   let invalid = 0
-  for (const line of raw.split('\n')) {
-    productive()
-    const text = line.trim()
-    if (!text) continue
-    let e
-    try { e = JSON.parse(text) } catch { invalid++; continue }
-    if (!message(e)) continue
+  const records = transcriptRecords(e => {
+    if (!message(e)) return
     ids.push(e.uuid)
     if (typeof e.forkedFrom?.messageUuid === 'string') forked.set(e.uuid, e.forkedFrom)
-  }
+  }, () => { invalid++ })
+  for (const line of raw.split('\n')) { productive(); records.write(line) }
+  records.end()
   return { file, sha: sha(raw), ids, forked, invalid }
 }
 
@@ -1288,15 +1427,11 @@ async function load(file) {
   const raw = await readFile(file, 'utf8')
   const entries = []
   let invalid = 0
-  for (const line of raw.split('\n')) {
-    productive()
-    const text = line.trim()
-    if (!text) continue
-    try {
-      const e = JSON.parse(text)
-      if (e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
-    } catch { invalid++ }
-  }
+  const records = transcriptRecords(e => {
+    if (e && typeof e === 'object' && !Array.isArray(e)) entries.push(e)
+  }, () => { invalid++ })
+  for (const line of raw.split('\n')) { productive(); records.write(line) }
+  records.end()
   return { sha: sha(raw), entries, invalid }
 }
 
@@ -1697,14 +1832,9 @@ async function artifactIndex(file, kind, budget) {
         const first = data.subarray(0, data.indexOf(10) < 0 ? data.length : data.indexOf(10)).toString('utf8')
         result.timestamp = milliseconds(first.match(/"timestamp"\s*:\s*"([^"]{1,64})"/)?.[1])
       } else {
-        let parts = [], length = 0, skip = false, classified = false
+        let parts = [], length = 0, skip = false, classified = false, irrelevant = false
         const relevant = kind === 'agent' ? ['user', 'assistant'] : ['user', 'assistant', 'attachment', 'queue-operation']
-        const consume = () => {
-          if (skip || !length) return
-          const text = Buffer.concat(parts, length).toString('utf8').trim()
-          if (!text) return
-          let row
-          try { row = JSON.parse(text) } catch { throw artifactError('artifact contains an unreadable relevant line') }
+        const records = transcriptRecords(row => {
           if (!row || !relevant.includes(row.type)) return
           if (['user', 'assistant'].includes(row.type) && row.message && typeof row.message === 'object' && !Array.isArray(row.message)) {
             const event = { ...eventDescriptor(row), sessionId: row.sessionId }
@@ -1720,6 +1850,13 @@ async function artifactIndex(file, kind, budget) {
               cancelled: row.operation === 'remove' && !consumed || ['cancel', 'dequeue'].includes(row.operation), hasContent: Object.hasOwn(row, 'content'),
               ...(typeof row.content === 'string' || Array.isArray(row.content) ? queuedContent(row.content) : { hash: null }) })
           } else if (['user', 'assistant'].includes(row.type)) throw artifactError('artifact message is unreadable')
+        }, text => {
+          const type = text.match(/^\s*\{\s*"type"\s*:\s*"([^"]+)"/)?.[1]
+          if (!type || relevant.includes(type)) throw artifactError('artifact contains an unreadable relevant line')
+        })
+        const consume = () => {
+          if (skip) records.end()
+          else records.write(Buffer.concat(parts, length).toString('utf8'))
         }
         for (let position = 0; position < Number(detail.size);) {
           const chunk = await read(Math.min(64 * 1024, Number(detail.size) - position), position)
@@ -1732,14 +1869,18 @@ async function artifactIndex(file, kind, budget) {
               length += part.length
               const type = classified ? null : Buffer.concat(parts, length).subarray(0, 4096).toString('utf8').match(/^\s*\{\s*"type"\s*:\s*"([^"]+)"/)?.[1]
               classified ||= Boolean(type) || length >= 4096
-              if (type && !relevant.includes(type)) { skip = true; parts = [] }
-              else if (length > ARTIFACT_LINE_BYTES) throw artifactError('a relevant line exceeds 16 MiB', 'CLOUD_ARTIFACT_LINE_LIMIT')
+              irrelevant ||= Boolean(type) && !relevant.includes(type)
+              if (length > ARTIFACT_LINE_BYTES) {
+                if (irrelevant) { skip = true; parts = [] }
+                else throw artifactError('a relevant line exceeds 16 MiB', 'CLOUD_ARTIFACT_LINE_LIMIT')
+              }
             }
-            if (newline >= 0) { consume(); parts = []; length = 0; skip = false; classified = false }
+            if (newline >= 0) { consume(); parts = []; length = 0; skip = false; classified = false; irrelevant = false }
             start = newline < 0 ? chunk.length : newline + 1
           }
         }
         consume()
+        records.end()
       }
       if ((await artifactStat(file)).signature !== signature) throw artifactError('artifact changed while reading')
       return result
@@ -2411,18 +2552,17 @@ async function bridgeRead(plan, handle, parse = true) {
   const hash = createHash('sha256'), prefix = createHash('sha256'), tail = []
   const buffer = Buffer.alloc(64 * 1024), limit = Buffer.byteLength(plan.bytes ?? '')
   let parts = [], length = 0, last = null, prefixLast = null, invalid = false, newline = false
+  const records = transcriptRecords((entry, end) => {
+    if (entry?.type === 'bridge-session' && entry.sessionId === plan.sessionId) {
+      last = entry
+      if (end <= plan.length) prefixLast = entry
+    }
+  }, () => { invalid = true }, bytes => memory.check(bytes * 4))
   const consume = end => {
     memory.check(length * 4)
-    const text = Buffer.concat(parts, length).toString('utf8').trim()
+    const text = Buffer.concat(parts, length).toString('utf8')
     parts = []; length = 0
-    if (!text) return
-    try {
-      const entry = JSON.parse(text)
-      if (entry?.type === 'bridge-session' && entry.sessionId === plan.sessionId) {
-        last = entry
-        if (end <= plan.length) prefixLast = entry
-      }
-    } catch { invalid = true }
+    records.write(text, end)
   }
   for (let at = 0; at < size;) {
     const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - at), at)
@@ -2447,6 +2587,7 @@ async function bridgeRead(plan, handle, parse = true) {
     at += bytesRead
   }
   if (length) consume(size)
+  records.end()
   await bridgeStable(plan, handle, signature)
   return { length: size, fingerprint: signature, sha: hash.copy().digest('hex'), hash,
     prefixHash: prefix.copy(), intendedSha: prefix.copy().update(plan.bytes ?? '').digest('hex'), prefixSha: prefix.digest('hex'), prefixLast, tail: Buffer.concat(tail), last, invalid, newline }
@@ -2915,6 +3056,11 @@ async function latestReceipt(paths) {
 }
 
 async function deferredWorkflow(paths, latest) {
+  const sidebar = await pendingSidebarTransaction(paths)
+  if (sidebar) {
+    const record = await sidebarRecord(paths, sidebar)
+    return { file: sidebar.receiptFile, receipt: record?.receipt ?? { sessions: [], superseded: [], cloudChecks: [], toAccount: sidebar.toAccount, to: sidebar.toAccount.label }, mode: 'sidebar', sources: sidebar.fromAccounts, sidebar }
+  }
   if (latest === undefined) latest = await latestReceipt(paths)
   if (!latest || latest.corrupt) return null
   const { receipt } = latest
@@ -3186,6 +3332,10 @@ async function writeTaskRegistrations(transfers, side, present, paths, inspect, 
 }
 
 async function finishUndo(receipt, file, paths, options = {}) {
+  return receipt.sidebar ? withSidebarUndo(receipt, file, paths, options, () => finishUndoRecords(receipt, file, paths, options)) : finishUndoRecords(receipt, file, paths, options)
+}
+
+async function finishUndoRecords(receipt, file, paths, options = {}) {
   const root = path.join(paths.state, 'quarantine')
   const dest = path.join(root, receipt.at)
   const superseded = receipt.superseded ?? [], undoing = receipt.undoing ?? []
@@ -3357,6 +3507,7 @@ async function reconcileFiles(paths, options = {}) {
     const remote = await restoreRemote(receipt, p.file, paths, options)
     if (remote.problems.length) return { title: 'Remote Control undo recovery blocked', error: remote.problems.join(', '), problems: remote.problems }
     if (remote.pending.length) return { title: 'Undo pending', error: `sign Claude Desktop into ${remote.pending.join(' or ')}`, pendingUndo: remote.pending, remoteRestored: remote.restored, receipt }
+    if (receipt.sidebar && appProcess(paths, inspect())) return { title: 'Sidebar undo needs a restart', error: 'Restart Claude Desktop to finish restoring sidebar sections', sidebarRestart: true, receipt, file: p.file }
     const result = await finishUndo(receipt, p.file, paths, options)
     if (result.restoreProblems) return { title: 'undo recovery blocked', error: result.restoreProblems.join(', '), problems: result.restoreProblems }
     return { title: `${receipt.sessions.length} sessions`, error: 'interrupted undo completed', undo: result }
@@ -4249,7 +4400,7 @@ async function transferRecords(inv, to, paths, report, context = {}) {
   context.check?.(true)
   if (context.restart && inv.cloud?.checked) throw new Error('Cloud work cannot run inside the restart window')
   const deferred = await deferredWorkflow(paths)
-  if (deferred && context.existing?.file !== deferred.file) return { deferred, ok: false, complete: false, pendingCloud: deferred.mode === 'cloud' ? deferred.sources.length : 0 }
+  if (deferred && context.existing?.file !== deferred.file && !(deferred.mode === 'sidebar' && context.sidebarReceiptFile === deferred.file)) return { deferred, ok: false, complete: false, pendingCloud: deferred.mode === 'cloud' ? deferred.sources.length : 0 }
   const started = Date.now()
   const startedAt = inv.requestedAt ?? new Date(started).toISOString()
   const at = context.existing?.receipt.at ?? context.at ?? stamp()
@@ -4586,6 +4737,7 @@ export function finishPending(paths, options = {}) {
 
 export function keepLocal(paths, options = {}) {
   return locked(paths, async () => {
+    if (await pendingSidebarTransaction(paths)) return { ok: false, recoveryRequired: true, reason: 'Finish sidebar preservation before keeping this move' }
     const recovery = await recoveryPending(paths)
     if (recovery) return { recoveryRequired: true, recovery }
     const latest = await latestReceipt(paths)
@@ -4639,6 +4791,7 @@ export function keepLocal(paths, options = {}) {
 }
 
 export const move = (inv, to, paths, report = () => {}) => locked(paths, async () => {
+  if (await pendingSidebarTransaction(paths)) return { deferred: await deferredWorkflow(paths), ok: false, complete: false, code: 'SIDEBAR_PENDING' }
   const reconciled = await reconcile(paths, { cloud: inv.cloud?.client })
   return reconciled ? { reconciled, recoveryRequired: true, ok: false } : transfer(inv, to, paths, report)
 })
@@ -4649,15 +4802,19 @@ export function executeMove(from, to, paths, options = {}) {
   const approving = options.approve != null
   return locked(paths, async () => {
     const inspect = () => options.io?.inspect?.() ?? options.processes ?? processTable(paths.claudeApp)
-    const kind = options.recover ? 'recover' : options.undo ? 'undo' : from ? 'move' : options.finish ? 'finish' : 'refresh'
-    const receiptFile = (options.resume ? options.resumeFile : options.receiptFile) ?? null
+    const sidebarPending = await pendingSidebarTransaction(paths)
+    if (options.sidebarFinish && !sidebarPending) return { nothing: true, ok: true, complete: true }
+    if (sidebarPending && !options.sidebarFinish) return { deferred: await deferredWorkflow(paths), ok: false, complete: false, code: 'SIDEBAR_PENDING', reason: 'Finish sidebar recovery before starting another operation' }
+    const kind = options.sidebarFinish ? 'sidebar' : options.recover ? 'recover' : options.undo ? 'undo' : from ? 'move' : options.finish ? 'finish' : 'refresh'
+    const receiptFile = options.sidebarFinish ? sidebarPending.receiptFile : (options.resume ? options.resumeFile : options.receiptFile) ?? null
     const planFile = path.join(paths.state, 'restart-plan.json')
     const saved = approving ? await readJson(planFile).catch(() => null) : null
     if (approving && (!saved || saved.token !== options.approve || sha(stable(without(saved, ['token']))) !== saved.token || saved.kind !== kind)) {
       return { ok: false, code: 'RESTART_APPROVAL_CHANGED', reason: 'Restart approval is missing or does not match the saved plan' }
     }
     if (saved && (saved.receiptFile ?? null) !== receiptFile) return { ok: false, reason: 'The approved pending receipt changed' }
-    if ((options.undo || options.recover || saved?.receiptFile) && (await latestReceipt(paths))?.file !== receiptFile) return { ok: false, reason: 'The operation receipt changed' }
+    if (options.sidebarFinish && saved && saved.sidebarDigest !== sha(stable(sidebarPending))) return { ok: false, code: 'RESTART_APPROVAL_CHANGED', reason: 'The pending sidebar operation changed after restart approval' }
+    if (!options.sidebarFinish && (options.undo || options.recover || saved?.receiptFile) && (await latestReceipt(paths))?.file !== receiptFile) return { ok: false, reason: 'The operation receipt changed' }
     const selection = from ? { from: from.map((account) => ({ ...accountRef(account), files: [...account.sessions, ...account.unreadable].map(desktopFileOf) })), to: accountRef(to) } : null
     if (saved && (Boolean(saved.selection) !== Boolean(selection) || selection && (!sameAccount(saved.selection.to, selection.to) || saved.selection.from.length !== selection.from.length || !saved.selection.from.every((source) => selection.from.some((row) => sameAccount(row, source)))))) {
       return { ok: false, code: 'RESTART_APPROVAL_CHANGED', reason: 'The selected accounts changed after the restart plan' }
@@ -4669,16 +4826,22 @@ export function executeMove(from, to, paths, options = {}) {
       const problems = (await taskTransferProblems(taskTransfers, paths, inspect, true)).filter(problem => problem !== SCHEDULER_OWNS)
       if (problems.length) return { ok: false, reason: problems.join(', ') }
     }
-    const reconciled = options.recover ? null : await reconcile(paths, options)
+    const undoReceipt = options.undo ? await latestReceipt(paths) : null
+    const sidebarUndo = Boolean(undoReceipt?.receipt?.sidebar)
+    const reconciled = options.recover || options.sidebarFinish || sidebarUndo ? null : await reconcile(paths, options)
     if (reconciled) return { reconciled, recoveryRequired: true, ok: false }
     const deferred = await deferredWorkflow(paths)
     if (options.resume && (deferred?.mode !== 'local' || deferred.file !== options.resumeFile)) return { ok: false, reason: 'The pending move changed. No stale continuation was run.' }
     let existing = options.resume ? deferred : null
     if (from && deferred && !existing) return { deferred, ok: false, complete: false, pendingCloud: deferred.mode === 'cloud' ? deferred.sources.length : 0 }
-    const drift = await inspectPlaced(paths)
-    if (drift.changed.length) report('changed', `${quantity(drift.changed.length, 'moved session')} now has different metadata. Evidence saved with the receipt.`)
+    const unreadable = options.sidebarFinish ? [] : (await inspectPlaced(paths)).changed.filter(row => row.fields.includes('record unavailable'))
+    if (unreadable.length) report('changed', `${quantity(unreadable.length, 'moved session record cannot be read', 'moved session records cannot be read')}. Evidence saved with the receipt.`)
     if (options.finish && deferred?.file !== options.receiptFile) return { ok: false, reason: 'The pending move changed before its restart' }
     let chosen = saved?.selection ?? selection
+    const preserveSections = Boolean(chosen && await sidebarDatabasePresent(paths))
+    const transferCurrent = (inv, target, report, context) => preserveSections
+      ? transferWithSidebar(inv, target, paths, report, context, { ...options.io, inspect })
+      : transfer(inv, target, paths, report, context)
     const sessionFiles = new Set(receiptSummary(existing?.receipt ?? {}).notMoved.map(row => row.file).filter(Boolean))
     const sessionProgress = receipt => {
       const retired = retiredFiles(receipt ?? {})
@@ -4699,6 +4862,7 @@ export function executeMove(from, to, paths, options = {}) {
       const target = latest.find((account) => sameAccount(account, chosen.to))
       if (!target) throw new Error('Destination account is no longer available')
       const inv = await inventory(sources, target, paths, preparatory ? prepareReport : report, { cloud, cloudRequested: options.cloudRequested, cloudError: options.cloudError, requestedAt, writeCache: true, processes: inspect(), inspect, check })
+      if (preserveSections) inv.sidebar = true
       for (const file of [...inv.sources.map(row => row.file), ...receiptSummary({ failed: inventoryFailures(inv) }).notMoved.map(row => row.file)]) sessionFiles.add(file)
       sessionProgress(existing?.receipt)
       return { inv, target }
@@ -4706,19 +4870,24 @@ export function executeMove(from, to, paths, options = {}) {
     const initialCloud = saved || existing ? null : options.cloud
     const initial = chosen ? await replan(initialCloud, undefined, approving) : null
     if (options.finish && !canRestartWaiting({ cloudChecks: deferred.receipt.cloudChecks.filter(check => sameAccount(check, saved?.finishAccount ?? options.finishAccount)) }, inspect())) return { nothing: true, ok: true }
+    if (preserveSections && initial && kind === 'move' && !saved && !existing?.receipt.sidebar) {
+      const missing = await missingSidebarSections(paths, initial.inv, initial.target)
+      if (missing?.length) { const failure = missingSectionsFailure(missing); return { ok: false, complete: false, code: failure.code, missing, reason: failure.message } }
+    }
     const plan = saved ?? await restartPlan(initial?.inv ?? null, paths, inspect())
+    if (plan && options.moveOnly && preserveSections) return { ok: false, complete: false, code: 'SIDEBAR_RESTART_REQUIRED', reason: 'Sidebar preservation requires the approved Claude Desktop restart' }
     if (plan && options.background) return { pendingLocal: true, ok: true }
     if (plan && !options.moveOnly) {
       if (!saved || saved.fingerprint !== plan.fingerprint) {
         const active = options.cloud ?? await signedIn(paths)
-        const proposal = { version: 1, ...plan, kind, resume: Boolean(existing), receiptFile, finishAccount: options.finishAccount ?? null, selection: chosen, remainingCount: chosen ? sessionFiles.size : null, requestedAt, createdAt: new Date().toISOString(), nonce: randomUUID(),
+        const proposal = { version: 1, ...plan, kind, ...(preserveSections || sidebarUndo || options.sidebarFinish ? { sidebar: true } : {}), ...(sidebarPending ? { sidebarDigest: sha(stable(sidebarPending)) } : {}), resume: Boolean(existing), receiptFile, finishAccount: options.finishAccount ?? null, selection: chosen, remainingCount: chosen ? sessionFiles.size : null, requestedAt, createdAt: new Date().toISOString(), nonce: randomUUID(),
           deferredCloudSources: options.cloudRequested ? chosen?.from.filter((source) => (!active.account || source.account === active.account) && (!active.org || source.org === active.org)).map(accountRef) ?? [] : [] }
         proposal.token = sha(stable(proposal))
         await saveJson(planFile, proposal)
         return { plan: proposal, ok: true }
       }
       let prepared = null, pendingPlan = plan
-      if (initial) {
+      if (initial && !preserveSections) {
         const live = inspect(), desktop = appProcess(paths, live)
         if (!desktop || restartFingerprint(desktop, live) !== plan.fingerprint) return { ok: false, code: 'RESTART_PLAN_CHANGED', reason: 'Open Claude sessions changed. Review the restart plan again.' }
         const current = await restartPlan(initial.inv, paths, live)
@@ -4742,11 +4911,18 @@ export function executeMove(from, to, paths, options = {}) {
       }
       const restarted = await withDesktopRestart({ ...pendingPlan, receiptFile: existing?.file ?? plan.receiptFile }, paths, async (context) => {
         await unlink(planFile)
+        if (options.sidebarFinish) return finishSidebarOperation(paths, options, context)
         if (options.recover) {
           const reconciled = await reconcileFiles(paths, { ...options, inspect, check: context.check })
           return reconciled?.undo ? { ...reconciled.undo, ok: true, complete: true } : { reconciled, recoveryRequired: true, ok: false }
         }
         if (options.undo) {
+          const pending = await recoveryPending(paths)
+          if (pending?.receipt?.sidebar && pending.receipt.undoing) {
+            if (pending.receipt.remoteUndoing?.length) return { ok: false, reason: 'Finish Remote Control restoration before restarting Claude' }
+            const recovered = await reconcileFiles(paths, { ...options, inspect, check: context.check })
+            return recovered?.undo ? { ...recovered.undo, ok: true, complete: true } : { reconciled: recovered, ok: false, complete: false }
+          }
           const result = await undoFiles(paths, { ...options, inspect, check: context.check })
           return { ...result, ok: Boolean(result.dest), complete: Boolean(result.dest) }
         }
@@ -4757,12 +4933,13 @@ export function executeMove(from, to, paths, options = {}) {
         inv.held = pendingPlan.held.filter(row => row.sources.some(source => !ready.has(source.file)))
         inv.deferredCloudSources = saved.deferredCloudSources
         options.summary?.(inv)
-        const result = await transfer(inv, target, paths, report, { ...context, existing, sessionProgress, refreshCloudChecks: prepared && !options.resume })
+        const result = await transferCurrent(inv, target, report, { ...context, existing, sessionProgress, refreshCloudChecks: prepared && !options.resume })
         return prepared && result ? { ...result, added: (prepared.added ?? 0) + (result.added ?? 0), targetChanged: prepared.targetChanged || result.targetChanged } : result
       }, report, options.io)
       return { ...(restarted.result ?? prepared ?? {}), ok: restarted.ok && restarted.result?.ok !== false,
         restartOutcome: restarted.restart, restarted: restarted.restart.outcome === 'reopened', code: restarted.code === 'WORK_REFUSED' ? restarted.result?.code ?? restarted.code : restarted.code, reason: restarted.error ?? restarted.result?.reason }
     }
+    if (options.sidebarFinish) return finishSidebarOperation(paths, options)
     if (!chosen && options.recover) return { reconciled: await reconcileFiles(paths, { ...options, inspect }), recoveryRequired: true, ok: false }
     if (!chosen && options.undo) return undoFiles(paths, { ...options, inspect })
     if (!chosen) return inspect().filter((row) => desktopExecutable(row.executable)).length > 1
@@ -4773,7 +4950,7 @@ export function executeMove(from, to, paths, options = {}) {
     const heldFiles = new Set(inv.held.flatMap((row) => row.sources.map((source) => source.file)))
     inv.move = inv.move.filter((row) => !(row.members ?? [row]).some((source) => heldFiles.has(source.file)))
     options.summary?.(inv)
-    const result = await transfer(inv, target, paths, report, { existing, sessionProgress })
+    const result = await transferCurrent(inv, target, report, { existing, sessionProgress })
     return result ?? { nothing: true, ok: true }
   })
 }
@@ -4821,10 +4998,12 @@ async function completeActiveCloud(result, paths, options = {}) {
 }
 
 export async function finishWorkflow(paths, options = {}) {
+  if (await pendingSidebarTransaction(paths)) return options.background ? { pendingLocal: true, ok: true, complete: false } : executeMove(null, null, paths, { ...options, sidebarFinish: true })
   const approving = options.approve != null
   if (approving && (typeof options.approve !== 'string' || !/^[a-f0-9]{64}$/.test(options.approve))) return { ok: false, code: 'RESTART_APPROVAL_CHANGED', reason: 'Restart approval is missing or does not match the saved plan' }
   const recovery = await recoveryPending(paths)
   if (recovery) {
+    if (recovery.receipt?.sidebar && recovery.receipt.undoing && !options.background) return undo(paths, options)
     if (options.background && recovery.receipt?.localRecovery?.blocked) return { ...recovery, summary: receiptSummary(recovery.receipt), code: 'LOCAL_RECOVERY_BLOCKED', recoveryRequired: true, ok: false,
       reconciled: { title: 'Move recovery blocked', error: recovery.receipt.localRecovery.blocked } }
     const taskTransfers = recovery.receipt ? recoveryFamilies(recovery.receipt) : []
@@ -4896,6 +5075,7 @@ async function inspectPlaced(paths) {
 export const verifyPlaced = (paths) => locked(paths, () => inspectPlaced(paths))
 
 export async function sweep(paths, options = {}) {
+  if (await pendingSidebarTransaction(paths)) return { pending: true, ok: true, complete: false }
   const recovered = await locked(paths, () => reconcile(paths, { ...options, background: true }))
   if (recovered?.pendingUndo) return { pending: true, pendingUndo: recovered.pendingUndo, ok: true, complete: false }
   if (recovered) return { recovered, error: `${recovered.title}: ${recovered.error}`, ok: false }
@@ -4917,6 +5097,14 @@ export async function sweep(paths, options = {}) {
 }
 
 export async function undo(paths, options = {}) {
+  const pendingSidebar = await pendingSidebarTransaction(paths)
+  if (pendingSidebar) {
+    const result = await executeMove(null, null, paths, { ...options, sidebarFinish: true })
+    if (pendingSidebar.direction === 'move' && !result.plan && result.ok !== false) return { ...result, ok: false, reconciled: { title: 'Sidebar recovery completed', error: 'Run Undo again to restore the session move' }, recoveryRequired: true }
+    return result
+  }
+  const sidebarLatest = await latestReceipt(paths)
+  if (sidebarLatest?.receipt?.sidebar && sidebarLatest.receipt.undoing && !sidebarLatest.receipt.remoteUndoing?.length) return executeMove(null, null, paths, { ...options, undo: true, receiptFile: sidebarLatest.file })
   if (options.approve != null) {
     const recovery = await recoveryPending(paths)
     const recover = Boolean(recovery?.receipt?.taskTransfers?.length)
@@ -4924,6 +5112,7 @@ export async function undo(paths, options = {}) {
     return executeMove(null, null, paths, { ...options, undo: !recover, recover, receiptFile: latest?.file })
   }
   const result = await locked(paths, () => undoFiles(paths, options))
+  if (result.reconciled?.sidebarRestart) return executeMove(null, null, paths, { ...options, undo: true, receiptFile: result.reconciled.file })
   if (!result.restartNeeded) return result
   return executeMove(null, null, paths, { ...options, undo: !result.receipt.undoing, recover: Boolean(result.receipt.undoing), receiptFile: result.file })
 }
@@ -4952,7 +5141,8 @@ async function undoFiles(paths, options = {}) {
     ...await bridgeProblems(receipt.sessions, true),
     ...await taskTransferProblems(receipt.taskTransfers, paths, inspect) ]
   const schedulerHeld = blocked.length > 0 && blocked.every(problem => problem === SCHEDULER_OWNS) && !options.check
-  if (schedulerHeld && !receipt.remote?.length) return { restartNeeded: true, file, receipt }
+  const sidebarHeld = receipt.sidebar && appProcess(paths, inspect()) && !options.check
+  if ((schedulerHeld || sidebarHeld) && !receipt.remote?.length) return { restartNeeded: true, file, receipt }
   if (blocked.length && !schedulerHeld) return { receipt, restoreProblems: blocked }
   const plan = await prepareUndo(receipt, paths)
   const changedAfterSnapshot = []
@@ -4965,6 +5155,10 @@ async function undoFiles(paths, options = {}) {
   const activationBlocked = await activationProblems(receipt)
   activationBlocked.push(...await undoParentProblems(receipt), ...(await taskTransferProblems(receipt.taskTransfers, paths, inspect)).filter(problem => !schedulerHeld || problem !== SCHEDULER_OWNS))
   if (activationBlocked.length) return { receipt, restoreProblems: activationBlocked }
+  if (receipt.sidebar && !sidebarHeld) {
+    try { await previewSidebarUndo(receipt, file, paths, options) }
+    catch (error) { return { receipt, restoreProblems: [error.message] } }
+  }
   receipt.undoing = plan
   if (receipt.remote?.length) receipt.remoteUndoing = structuredClone(receipt.remote)
   cancelCloudChecks(receipt)
@@ -4972,7 +5166,7 @@ async function undoFiles(paths, options = {}) {
   const remote = await restoreRemote(receipt, file, paths, options)
   if (remote.problems.length) return { receipt, restoreProblems: remote.problems }
   if (remote.pending.length) return { receipt, pendingUndo: remote.pending, remoteRestored: remote.restored }
-  if (schedulerHeld) return { restartNeeded: true, file, receipt }
+  if (schedulerHeld || sidebarHeld) return { restartNeeded: true, file, receipt }
   return finishUndo(receipt, file, paths, { ...options, inspect })
 }
 
@@ -4981,11 +5175,13 @@ function describe(list) {
   return emails.size === 1 ? `${[...emails][0]} · ${list.map((a) => a.orgName ?? short(a.org)).join(' + ')}` : list.map((a) => a.label).join(', ')
 }
 
-function find(all, sel) {
+function find(all, sel, target = false) {
   const hay = (a) => `${a.email ?? ''} ${a.account} ${a.orgName ?? ''} ${a.org}`.toLowerCase()
   const hits = all.filter((a) => sel.toLowerCase().split(/\s+/).every((t) => hay(a).includes(t)))
-  if (hits.length === 1) return hits[0]
-  throw new Error(hits.length ? `"${sel}" matches ${hits.map((a) => a.label).join(', ')}` : `"${sel}" matches no account`)
+  const usable = target ? hits.filter((a) => !a.stray) : hits
+  if (usable.length === 1) return usable[0]
+  if (hits.length && !usable.length) throw new Error(`${hits[0].label} ${STRAY_TARGET}`)
+  throw new Error(usable.length ? `"${sel}" matches ${usable.map((a) => a.label).join(', ')}` : `"${sel}" matches no account`)
 }
 
 export function step(state, key) {
@@ -5149,10 +5345,13 @@ async function menubar(paths, remove, snapshot) {
     await rm(app, { recursive: true, force: true })
     await rename(fresh, app)
   }
-  const script = path.join(app, 'Contents/Resources/transplant.js')
+  const resources = path.join(app, 'Contents/Resources')
+  stop()
+  await bundleSidebarRuntime(resources)
+  const script = path.join(resources, 'transplant.js')
   await copyFile(path.join(HERE, 'transplant.js'), script)
   await writeFile(path.join(app, 'Contents/Resources/package.json'), jsonText({ type: 'module', version: VERSION }))
-  const config = jsonText({ node: process.execPath, script, nodeArgs: [`--max-old-space-size=${menubarHeapMiB()}`] })
+  const config = jsonText({ node: process.execPath, script, disableUpstreamUpdates: true, nodeArgs: [`--max-old-space-size=${menubarHeapMiB()}`] })
   await writeFile(path.join(paths.state, 'menubar.json'), config)
   await writeFile(path.join(app, 'Contents/Resources/menubar.json'), config)
   stop()
@@ -5161,6 +5360,796 @@ async function menubar(paths, remove, snapshot) {
   const load = spawnSync('launchctl', ['bootstrap', domain, agent], { encoding: 'utf8' })
   if (load.status !== 0) throw new Error(`launchctl failed: ${(load.stderr || '').trim()}`)
   return `menubar installed | starts at login | ${app}`
+}
+
+const SECTION_STORAGE_KEYS = ['dframe-store', 'dframe-code-sections', 'dframe-group-scopes']
+const SECTION_FIELDS = ['customGroupsByScope', 'codeSidebarByScope', 'pendingLegacyGroupMigration', 'pinnedOrder', 'homeProjectsPinnedOrder', 'collapsedGroups', 'collapsedFamilies', 'groupByByMode', 'sortByByMode', 'navPinnedIds', 'navPinV', 'folderAppearanceByKey', 'sidebarRowCountsByScope']
+const sectionObject = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+const sectionJson = raw => { const value = JSON.parse(raw); if (!sectionObject(value)) throw new Error('Unsupported sidebar storage'); return value }
+
+function validateSectionLayout(state) {
+  const strings = value => Array.isArray(value) && value.every(item => typeof item === 'string')
+  const uniqueIds = rows => {
+    const ids = rows.map(row => row.id)
+    if (new Set(ids).size !== ids.length) throw new Error('Duplicate sidebar layout identifiers')
+  }
+  const groups = value => {
+    if (!sectionObject(value) || !Array.isArray(value.groups) || !sectionObject(value.assignments) || !sectionObject(value.order) ||
+        value.groups.some(group => !sectionObject(group) || typeof group.id !== 'string' || typeof group.name !== 'string') ||
+        Object.values(value.assignments).some(id => typeof id !== 'string') || Object.values(value.order).some(order => !strings(order)) || value.orderedGroups !== undefined && !strings(value.orderedGroups)) throw new Error('Unsupported custom group layout')
+    uniqueIds(value.groups)
+  }
+  const sections = value => {
+    if (!sectionObject(value) || !Array.isArray(value.sections) || value.sections.some(section => !sectionObject(section) || typeof section.id !== 'string' || typeof section.kind !== 'string' || Object.hasOwn(section, 'members') && !strings(section.members))) throw new Error('Unsupported Code section layout')
+    uniqueIds(value.sections)
+  }
+  for (const [field, validate] of [['customGroupsByScope', groups], ['codeSidebarByScope', sections]]) {
+    if (!Object.hasOwn(state, field)) continue
+    if (!sectionObject(state[field])) throw new Error('Unsupported sidebar scope table')
+    for (const layout of Object.values(state[field])) validate(layout)
+  }
+  if (state.pendingLegacyGroupMigration != null) groups(state.pendingLegacyGroupMigration)
+  for (const field of ['pinnedOrder', 'homeProjectsPinnedOrder', 'collapsedGroups', 'collapsedFamilies', 'navPinnedIds']) {
+    if (!Object.hasOwn(state, field) || field === 'navPinnedIds' && state[field] === null) continue
+    if (!strings(state[field])) throw new Error('Unsupported sidebar ordered list')
+  }
+}
+
+export function sectionSnapshot(storage, origin) {
+  const stores = Object.fromEntries(SECTION_STORAGE_KEYS.map(key => [key, storage.getItem(key)]))
+  const snapshot = { format: 'claude-transplant-sections', version: 1, origin, stores }
+  validateSectionSnapshot(snapshot)
+  return snapshot
+}
+
+export function validateSectionSnapshot(snapshot) {
+  if (!sectionObject(snapshot) || snapshot.format !== 'claude-transplant-sections' || snapshot.version !== 1 || typeof snapshot.origin !== 'string' || !snapshot.origin || !sectionObject(snapshot.stores)) throw new Error('Unsupported sections snapshot')
+  for (const key of SECTION_STORAGE_KEYS) {
+    const raw = snapshot.stores[key]
+    if (raw !== null && typeof raw !== 'string') throw new Error(`Missing or invalid ${key}`)
+    if (raw !== null) sectionJson(raw)
+  }
+  if (snapshot.stores['dframe-store'] === null) throw new Error('Claude sidebar store is absent; export from the Claude application frame')
+  const store = sectionJson(snapshot.stores['dframe-store'])
+  if (store.version !== 1 || !sectionObject(store.state)) throw new Error('Unsupported Claude sidebar store version')
+  validateSectionLayout(store.state)
+  for (const [key, field] of [['dframe-group-scopes', 'customGroupsByScope'], ['dframe-code-sections', 'codeSidebarByScope']]) {
+    if (snapshot.stores[key] !== null) validateSectionLayout({ [field]: sectionJson(snapshot.stores[key]) })
+  }
+  return snapshot
+}
+
+export function sectionPlan(source, current, options = {}) {
+  validateSectionSnapshot(source)
+  validateSectionSnapshot(current)
+  if (source.origin !== current.origin) throw new Error('Source and destination origins differ')
+  const stores = { ...current.stores }, warnings = []
+  const scoped = options.fromScope !== undefined || options.toScope !== undefined
+  const validScope = value => typeof value === 'string' && /^[^/]+\/[^/]+$/.test(value)
+  if (scoped && (!validScope(options.fromScope) || !validScope(options.toScope))) throw new Error('Both scopes must be exact account/org pairs')
+  if (scoped && options.fromScope === options.toScope) throw new Error('Omit scope options for a same-account layout restore')
+  if (!scoped && options.mapping !== undefined) throw new Error('A session mapping requires source and destination scopes')
+  const sourceStore = sectionJson(source.stores['dframe-store'])
+  const targetStore = sectionJson(current.stores['dframe-store'])
+  if (!scoped) {
+    for (const field of SECTION_FIELDS) {
+      if (Object.hasOwn(sourceStore.state, field)) targetStore.state[field] = structuredClone(sourceStore.state[field])
+      else delete targetStore.state[field]
+    }
+    for (const key of SECTION_STORAGE_KEYS.slice(1)) stores[key] = source.stores[key]
+  } else {
+    if (!sectionObject(options.mapping) || !Object.keys(options.mapping).length) throw new Error('Cross-account layouts require an explicit session mapping; this command does not move conversations')
+    const mapping = new Map(Object.entries(options.mapping))
+    const supportedRef = ref => typeof ref === 'string' && /^(code|chat|cowork|scheduled-task):.+/.test(ref)
+    if ([...mapping].some(([a, b]) => !supportedRef(a) || !supportedRef(b) || a.split(':')[0] !== b.split(':')[0]) || new Set(mapping.values()).size !== mapping.size) throw new Error('Session mapping must use unique, matching conversation types')
+    const remap = refs => {
+      if (!Array.isArray(refs) || refs.some(ref => typeof ref !== 'string')) throw new Error('Unsupported sidebar member list')
+      return refs.flatMap(ref => {
+        if (mapping.has(ref)) return [mapping.get(ref)]
+        warnings.push(`Unmapped conversation omitted: ${ref}`)
+        return []
+      })
+    }
+    const remapGroups = value => {
+      if (!sectionObject(value) || !Array.isArray(value.groups) || !sectionObject(value.assignments) || !sectionObject(value.order)) throw new Error('Unsupported custom group layout')
+      return { ...value,
+        assignments: Object.fromEntries(Object.entries(value.assignments).flatMap(([ref, group]) => remap([ref]).map(mapped => [mapped, group]))),
+        order: Object.fromEntries(Object.entries(value.order).map(([group, refs]) => [group, remap(refs)])) }
+    }
+    const remapSections = value => {
+      if (!sectionObject(value) || !Array.isArray(value.sections)) throw new Error('Unsupported Code section layout')
+      return { ...value, sections: value.sections.map(section => {
+        if (!sectionObject(section)) throw new Error('Unsupported Code section')
+        return Object.hasOwn(section, 'members') ? { ...section, members: remap(section.members) } : section
+      }) }
+    }
+    let found = false
+    const rehome = (sourceTable, targetTable, transform) => {
+      if (!sectionObject(sourceTable) || !Object.hasOwn(sourceTable, options.fromScope)) return targetTable
+      found = true
+      if (targetTable !== undefined && targetTable !== null && !sectionObject(targetTable)) throw new Error('Unsupported destination scope table')
+      const value = transform(structuredClone(sourceTable[options.fromScope]))
+      if (Object.hasOwn(targetTable ?? {}, options.toScope) && JSON.stringify(targetTable[options.toScope]) !== JSON.stringify(value)) throw new Error('Destination layout already exists and differs; preserve it or restore explicitly')
+      return { ...targetTable, [options.toScope]: value }
+    }
+    for (const [field, key, transform] of [['customGroupsByScope', 'dframe-group-scopes', remapGroups], ['codeSidebarByScope', 'dframe-code-sections', remapSections]]) {
+      const sourceTable = sourceStore.state[field] ?? (source.stores[key] === null ? undefined : sectionJson(source.stores[key]))
+      const table = rehome(sourceTable, targetStore.state[field], transform)
+      if (table !== undefined) targetStore.state[field] = table
+    }
+    for (const [key, transform] of [['dframe-group-scopes', remapGroups], ['dframe-code-sections', remapSections]]) {
+      const table = rehome(source.stores[key] === null ? {} : sectionJson(source.stores[key]), current.stores[key] === null ? {} : sectionJson(current.stores[key]), transform)
+      if (Object.keys(table).length || current.stores[key] !== null) stores[key] = JSON.stringify(table)
+    }
+    if (!found) throw new Error('Source scope has no supported section layout')
+    for (const field of ['pinnedOrder', 'homeProjectsPinnedOrder', 'navPinnedIds']) {
+      if (!Array.isArray(sourceStore.state[field])) continue
+      const added = sourceStore.state[field].filter(ref => mapping.has(ref)).map(ref => mapping.get(ref))
+      if (added.length) {
+        const existing = targetStore.state[field]
+        if (existing != null && !Array.isArray(existing)) throw new Error('Unsupported destination pinned order')
+        targetStore.state[field] = [...new Set([...(existing ?? []), ...added])]
+      }
+    }
+    warnings.push('Conversation availability is not verified. A mapping is not proof of a conversation transfer; regular Chat conversations must already exist in the destination.')
+  }
+  const targetRaw = JSON.stringify(targetStore)
+  stores['dframe-store'] = targetRaw === JSON.stringify(sectionJson(current.stores['dframe-store'])) ? current.stores['dframe-store'] : targetRaw
+  const changes = SECTION_STORAGE_KEYS.filter(key => stores[key] !== current.stores[key]).map(key => ({ key, before: current.stores[key], after: stores[key] }))
+  const plan = { format: 'claude-transplant-sections-plan', version: 1, origin: current.origin, changes, warnings: [...new Set(warnings)] }
+  validateSectionPlan(plan)
+  return plan
+}
+
+export function validateSectionPlan(plan) {
+  if (!sectionObject(plan) || plan.format !== 'claude-transplant-sections-plan' || plan.version !== 1 || typeof plan.origin !== 'string' || !plan.origin || !Array.isArray(plan.changes)) throw new Error('Unsupported sections plan')
+  const keys = new Set()
+  for (const change of plan.changes) {
+    if (!sectionObject(change) || !SECTION_STORAGE_KEYS.includes(change.key) || keys.has(change.key)) throw new Error('Invalid or repeated sidebar storage key')
+    keys.add(change.key)
+    for (const field of ['before', 'after']) {
+      if (change[field] !== null && typeof change[field] !== 'string') throw new Error('Invalid sidebar change')
+      if (change[field] !== null) sectionJson(change[field])
+    }
+    if (change.key === 'dframe-store') for (const field of ['before', 'after']) {
+      if (change[field] === null) throw new Error('A plan cannot remove the Claude sidebar store')
+      const value = sectionJson(change[field])
+      if (value.version !== 1 || !sectionObject(value.state)) throw new Error('Unsupported Claude sidebar store version')
+      validateSectionLayout(value.state)
+    }
+    if (change.key !== 'dframe-store') for (const field of ['before', 'after']) {
+      if (change[field] !== null) validateSectionLayout({ [change.key === 'dframe-group-scopes' ? 'customGroupsByScope' : 'codeSidebarByScope']: sectionJson(change[field]) })
+    }
+  }
+  return plan
+}
+
+export function applySectionPlan(storage, origin, plan, receiptKey, undo = false) {
+  validateSectionPlan(plan)
+  if (typeof receiptKey !== 'string' || !receiptKey || SECTION_STORAGE_KEYS.includes(receiptKey)) throw new Error('Invalid layout receipt key')
+  if (origin !== plan.origin) throw new Error('Wrong application origin; nothing changed')
+  if (!plan.changes.length) return { changed: 0 }
+  const raw = storage.getItem(receiptKey)
+  let receipt = raw === null ? null : sectionJson(raw)
+  if (receipt && (JSON.stringify(receipt.plan) !== JSON.stringify(plan) || !['pending', 'applied', 'undone'].includes(receipt.status))) throw new Error('Invalid layout receipt; nothing changed')
+  if (undo && (!receipt || receipt.status === 'undone')) throw new Error('No pending or applied layout to undo')
+  const alreadyApplied = !undo && receipt?.status === 'applied'
+  for (const change of plan.changes) {
+    const current = storage.getItem(change.key)
+    const expected = undo || alreadyApplied ? change.after : change.before
+    if (current !== expected && !(receipt?.status === 'pending' && (current === change.before || current === change.after))) throw new Error(`Sidebar changed since preview: ${change.key}; nothing changed`)
+  }
+  if (alreadyApplied) return { changed: 0, alreadyApplied: true }
+  const status = undo ? 'undone' : 'applied'
+  receipt = { plan, status: 'pending' }
+  const saved = JSON.stringify(receipt)
+  storage.setItem(receiptKey, saved)
+  if (storage.getItem(receiptKey) !== saved) throw new Error('Could not save layout receipt; nothing changed')
+  for (const change of plan.changes) {
+    const value = undo ? change.before : change.after
+    if (value === null) storage.removeItem(change.key)
+    else storage.setItem(change.key, value)
+    if (storage.getItem(change.key) !== value) throw new Error('Layout write did not verify; retain the plan and run its undo script')
+  }
+  for (const change of plan.changes) if (storage.getItem(change.key) !== (undo ? change.before : change.after)) throw new Error('Layout changed during restore; retain the plan and inspect the pending receipt')
+  const completed = JSON.stringify({ plan, status })
+  storage.setItem(receiptKey, completed)
+  if (storage.getItem(receiptKey) !== completed) throw new Error('Layout receipt did not verify; retain the plan and inspect the pending receipt')
+  return { changed: plan.changes.length, status, reloadRequired: true }
+}
+
+const sectionBrowserPrelude = () => [
+  `const SECTION_STORAGE_KEYS = ${JSON.stringify(SECTION_STORAGE_KEYS)};`,
+  `const sectionObject = ${sectionObject.toString()};`,
+  `const sectionJson = ${sectionJson.toString()};`,
+  validateSectionLayout.toString(), validateSectionSnapshot.toString(), validateSectionPlan.toString()
+].join('\n')
+
+export function sectionBackupScript() {
+  return `(() => {\n${sectionBrowserPrelude()}\n${sectionSnapshot.toString()}\nconst snapshot = sectionSnapshot(localStorage, location.origin);\nconst url = URL.createObjectURL(new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' }));\nconst anchor = document.createElement('a'); anchor.href = url; anchor.download = 'claude-sections-backup.json'; anchor.click();\nsetTimeout(() => URL.revokeObjectURL(url), 1000);\nreturn { exported: true, stores: Object.keys(snapshot.stores) };\n})()\n`
+}
+
+export function sectionRestoreScript(plan, undo = false) {
+  validateSectionPlan(plan)
+  const receiptKey = `claude-transplant-sections-receipt:${sha(JSON.stringify(plan))}`
+  return `(() => {\n${sectionBrowserPrelude()}\n${applySectionPlan.toString()}\nconst result = applySectionPlan(localStorage, location.origin, ${JSON.stringify(plan)}, ${JSON.stringify(receiptKey)}, ${undo});\nif (result.reloadRequired) location.reload();\nreturn result;\n})()\n`
+}
+
+export async function sectionsCommand(argv) {
+  const [command, ...flags] = argv, args = {}
+  const allowed = {
+    'backup-script': [],
+    'plan': ['source', 'current', 'from-scope', 'to-scope', 'mapping'],
+    'apply-script': ['plan'],
+    'undo-script': ['plan']
+  }
+  const help = 'claude-transplant sections backup-script\nclaude-transplant sections plan --source backup.json --current current.json [--from-scope account/org --to-scope account/org --mapping sessions.json]\nclaude-transplant sections apply-script --plan plan.json\nclaude-transplant sections undo-script --plan plan.json\nAll output goes to stdout. No command reads or writes Claude data. Run generated scripts in the Claude application frame; close other Claude windows and pause activity first.\n'
+  if (command === '--help' || command === undefined) return help
+  if (!Object.hasOwn(allowed, command)) throw new Error('Unknown sections command')
+  for (let i = 0; i < flags.length; i += 2) {
+    const flag = flags[i].slice(2), value = flags[i + 1]
+    if (!flags[i].startsWith('--') || !allowed[command].includes(flag) || !value || value.startsWith('--') || Object.hasOwn(args, flag)) throw new Error('Invalid sections arguments')
+    args[flag] = value
+  }
+  const load = async flag => {
+    if (!args[flag]) throw new Error(`--${flag} is required`)
+    const handle = await open(args[flag], constants.O_RDONLY | constants.O_NONBLOCK)
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size > 16 * 1024 * 1024) throw new Error('Sections input must be a regular JSON file under 16 MiB')
+      return JSON.parse(await handle.readFile('utf8'))
+    } finally { await handle.close() }
+  }
+  if (command === 'backup-script') return sectionBackupScript()
+  if (command === 'plan') {
+    const source = await load('source'), current = await load('current')
+    const mapping = args.mapping ? await load('mapping') : undefined
+    return `${JSON.stringify(sectionPlan(source, current, { fromScope: args['from-scope'], toScope: args['to-scope'], mapping }), null, 2)}\n`
+  }
+  return sectionRestoreScript(await load('plan'), command === 'undo-script')
+}
+
+const SIDEBAR_ORIGIN = 'https://claude.ai'
+const sidebarFailure = (message, code = 'SIDEBAR_BLOCKED') => Object.assign(new Error(message), { code })
+
+export function encodeSidebarString(value) {
+  if (typeof value !== 'string') throw sidebarFailure('Sidebar values must be strings')
+  const latin = /^[\u0000-\u00ff]*$/.test(value)
+  return Buffer.concat([Buffer.from([latin ? 1 : 0]), Buffer.from(value, latin ? 'latin1' : 'utf16le')])
+}
+
+export function decodeSidebarString(value) {
+  if (!Buffer.isBuffer(value) || !value.length || ![0, 1].includes(value[0]) || value[0] === 0 && value.length % 2 !== 1) throw sidebarFailure('Unsupported Chromium sidebar string encoding')
+  return value.subarray(1).toString(value[0] === 1 ? 'latin1' : 'utf16le')
+}
+
+const sidebarVarint = value => {
+  value = BigInt(value)
+  if (value < 0n || value > 0xffffffffffffffffn) throw sidebarFailure('Unsupported sidebar storage metadata value')
+  const bytes = []
+  do { bytes.push(Number(value & 127n) | (value > 127n ? 128 : 0)); value >>= 7n } while (value)
+  return Buffer.from(bytes)
+}
+
+function sidebarMetadata(bytes) {
+  if (!Buffer.isBuffer(bytes)) throw sidebarFailure('Claude sidebar storage metadata is absent')
+  let offset = 0
+  const read = () => {
+    let value = 0n
+    for (let shift = 0n; shift < 70n && offset < bytes.length; shift += 7n) {
+      const byte = bytes[offset++]
+      value |= BigInt(byte & 127) << shift
+      if (byte < 128) {
+        if (value > 0xffffffffffffffffn) break
+        return value
+      }
+    }
+    throw sidebarFailure('Corrupt sidebar storage metadata')
+  }
+  const fields = []
+  while (offset < bytes.length) {
+    const tag = read()
+    if ((tag & 7n) !== 0n || tag < 8n) throw sidebarFailure('Unsupported sidebar storage metadata schema')
+    fields.push({ tag, value: read() })
+  }
+  if ([8n, 16n].some(tag => fields.filter(field => field.tag === tag).length !== 1)) throw sidebarFailure('Unsupported sidebar storage metadata schema')
+  return {
+    size: fields.find(field => field.tag === 16n).value,
+    encode: (size, time) => Buffer.concat(fields.flatMap(field => [sidebarVarint(field.tag), sidebarVarint(field.tag === 16n ? size : field.tag === 8n ? time : field.value)]))
+  }
+}
+
+async function sidebarDatabasePresent(paths) {
+  if (!paths.sidebar) return false
+  const detail = await lstat(paths.sidebar).catch(error => { if (error.code === 'ENOENT') return null; throw error })
+  if (!detail) return false
+  if (!detail.isDirectory() || await realpath(paths.sidebar) !== path.join(await realpath(path.dirname(paths.sidebar)), path.basename(paths.sidebar))) throw sidebarFailure('Sidebar database must be a real directory')
+  return true
+}
+
+export async function openSidebarStore(paths, io = {}) {
+  if (!await sidebarDatabasePresent(paths)) return null
+  const inspect = io.inspect ?? (() => processTable(paths.claudeApp))
+  const check = () => {
+    io.check?.(true)
+    if (inspect().some(row => desktopExecutable(row.executable) || row.executable === path.join(paths.claudeApp, 'Contents/MacOS/Claude'))) throw sidebarFailure('Close Claude Desktop through the approved restart before preserving sidebar sections', 'SIDEBAR_RESTART_REQUIRED')
+  }
+  check()
+  for (const entry of await readdir(paths.sidebar, { withFileTypes: true })) if (!entry.isFile()) throw sidebarFailure('Unsupported entry in the sidebar database directory')
+  const { ClassicLevel } = await import('classic-level').catch(() => { throw sidebarFailure('Install the sidebar storage dependency before moving sessions', 'SIDEBAR_DEPENDENCY_MISSING') })
+  const db = new ClassicLevel(paths.sidebar, { keyEncoding: 'buffer', valueEncoding: 'buffer', createIfMissing: false, paranoidChecks: true })
+  const get = async key => {
+    try { const value = await db.get(key); return value === undefined ? null : Buffer.from(value) }
+    catch (error) { if (error.code === 'LEVEL_NOT_FOUND') return null; throw error }
+  }
+  const prefix = Buffer.from(`_${SIDEBAR_ORIGIN}\0`)
+  const physical = async name => {
+    const variants = [encodeSidebarString(name), Buffer.concat([Buffer.from([0]), Buffer.from(name, 'utf16le')])]
+    const entries = []
+    for (const encoded of variants) {
+      const key = Buffer.concat([prefix, encoded]), raw = await get(key)
+      if (raw !== null) entries.push({ key, encoded, raw, value: decodeSidebarString(raw) })
+    }
+    if (entries.length > 1) throw sidebarFailure('Duplicate Chromium encodings for the same sidebar key')
+    return entries[0] ?? { key: Buffer.concat([prefix, variants[0]]), encoded: variants[0], raw: null, value: null }
+  }
+  const snapshot = async () => {
+    check()
+    const stores = Object.fromEntries(await Promise.all(SECTION_STORAGE_KEYS.map(async key => [key, (await physical(key)).value])))
+    if (stores['dframe-store'] === null) {
+      if (SECTION_STORAGE_KEYS.slice(1).some(key => stores[key] !== null)) throw sidebarFailure('Sidebar sections exist but their main layout store is missing')
+      return null
+    }
+    return validateSectionSnapshot({ format: 'claude-transplant-sections', version: 1, origin: SIDEBAR_ORIGIN, stores })
+  }
+  const prepare = async (plan, { undo = false, recover = false } = {}) => {
+    check()
+    validateSectionPlan(plan)
+    if (plan.origin !== SIDEBAR_ORIGIN) throw sidebarFailure('Unsupported sidebar storage origin')
+    const changes = await Promise.all(plan.changes.filter(change => change.before !== change.after).map(async change => ({ ...change, physical: await physical(change.key), before: undo ? change.after : change.before, after: undo ? change.before : change.after })))
+    if (recover && changes.every(change => change.physical.value === change.after)) return { operations: [], changes }
+    if (changes.some(change => change.physical.value !== change.before)) throw sidebarFailure('Sidebar changed after the move snapshot; no layout was overwritten', 'SIDEBAR_CHANGED')
+    if (!changes.length) return { operations: [], changes }
+    const metadataKey = Buffer.from(`META:${SIDEBAR_ORIGIN}`), metadata = sidebarMetadata(await get(metadataKey))
+    let delta = 0n
+    const operations = changes.map(change => {
+      const raw = change.after === null ? null : encodeSidebarString(change.after)
+      delta += BigInt(raw === null ? -(change.physical.encoded.length + (change.physical.raw?.length ?? 0)) : raw.length - (change.physical.raw?.length ?? 0) + (change.physical.raw === null ? change.physical.encoded.length : 0))
+      return raw === null ? { type: 'del', key: change.physical.key } : { type: 'put', key: change.physical.key, value: raw }
+    })
+    const size = metadata.size + delta
+    if (size < 0n || size > (metadata.size > 10n * 1024n * 1024n ? metadata.size : 10n * 1024n * 1024n)) throw sidebarFailure('Preserved sections would exceed the supported local storage quota')
+    const time = (BigInt(io.timestamp?.() ?? Date.now()) + 11644473600000n) * 1000n
+    operations.push({ type: 'put', key: metadataKey, value: metadata.encode(size, time) })
+    return { operations, changes }
+  }
+  try {
+    await db.open()
+    const version = await get(Buffer.from('VERSION'))
+    if (version?.toString('ascii') !== '1') throw sidebarFailure('Unsupported Chromium local storage database version')
+    check()
+    return {
+      snapshot,
+      preview: async (plan, options = {}) => { await prepare(plan, options); return plan },
+      apply: async (plan, options = {}) => {
+        const { operations, changes } = await prepare(plan, options)
+        if (!operations.length) return { changed: 0 }
+        check()
+        await db.batch(operations, { sync: true })
+        for (const change of changes) if ((await physical(change.key)).value !== change.after) throw sidebarFailure('Sidebar database write did not verify; finish the pending operation')
+        const metadata = operations.at(-1)
+        if (!(await get(metadata.key))?.equals(metadata.value)) throw sidebarFailure('Sidebar storage metadata write did not verify')
+        return { changed: changes.length }
+      },
+      close: () => db.close()
+    }
+  } catch (error) {
+    await db.close().catch(() => {})
+    if (error.code === 'LEVEL_LOCKED' || error.cause?.code === 'LEVEL_LOCKED' || /lock.*already held|LOCK:.*(lock|temporarily unavailable)/i.test(error.message ?? '')) throw sidebarFailure('Claude sidebar storage is locked; no session move was started', 'SIDEBAR_LOCKED')
+    throw error
+  }
+}
+
+const sectionNameKey = name => String(name ?? '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
+
+export function automaticSectionPlan(snapshot, scopes, destination, entries) {
+  validateSectionSnapshot(snapshot)
+  const desired = structuredClone(snapshot), store = sectionJson(desired.stores['dframe-store'])
+  const groupsByScope = store.state.customGroupsByScope ?? (desired.stores['dframe-group-scopes'] === null ? {} : sectionJson(desired.stores['dframe-group-scopes']))
+  const sectionsByScope = store.state.codeSidebarByScope ?? (desired.stores['dframe-code-sections'] === null ? {} : sectionJson(desired.stores['dframe-code-sections']))
+  let target = structuredClone(groupsByScope[destination] ?? { groups: [], assignments: {}, order: {} })
+  let targetSections = structuredClone(sectionsByScope[destination] ?? null)
+  const unique = values => [...new Set(values)]
+  let copied = 0
+  const added = new Map()
+  for (const scope of scopes) {
+    if (scope === destination) throw sidebarFailure('Sidebar source and destination must differ')
+    const mapping = new Map(entries.filter(entry => entry.scope === scope).map(entry => [entry.from, entry.to]))
+    if ([...mapping].some(([from, to]) => !/^(code|scheduled-task):.+/.test(from) || from.split(':')[0] !== to.split(':')[0]) || new Set(mapping.values()).size !== mapping.size) throw sidebarFailure('Automatic sidebar mappings must identify distinct Code sessions or routines')
+    if (!mapping.size) continue
+    let source = groupsByScope[scope]
+    if (!source) continue
+    let sourceSections = sectionsByScope[scope]
+    const manualIds = new Set((sourceSections?.sections ?? []).filter(section => section.kind === 'manual').map(section => section.id))
+    const codeIds = new Set(Object.entries(source.assignments).filter(([ref]) => /^(code|scheduled-task):/.test(ref)).map(([, id]) => id))
+    const assignedIds = new Set(Object.values(source.assignments))
+    let selected = source.groups.filter(group => group.mode === 'code' || group.mode === undefined && (manualIds.has(group.id) || codeIds.has(group.id) || !assignedIds.has(group.id)))
+    if (!selected.length) continue
+    // A source section whose name matches a destination Code section joins it instead of becoming a duplicate
+    const alias = new Map()
+    for (const group of selected) {
+      if (target.groups.some(candidate => candidate.id === group.id)) continue
+      const match = target.groups.find(candidate => (candidate.mode ?? 'code') === (group.mode ?? 'code') && sectionNameKey(candidate.name) && sectionNameKey(candidate.name) === sectionNameKey(group.name) && ![...alias.values()].includes(candidate.id))
+      if (match) alias.set(group.id, match.id)
+    }
+    if (alias.size) {
+      const rename = id => alias.get(id) ?? id
+      selected = selected.map(group => alias.has(group.id) ? target.groups.find(candidate => candidate.id === alias.get(group.id)) : group)
+      source = { ...source, assignments: Object.fromEntries(Object.entries(source.assignments).map(([ref, id]) => [ref, rename(id)])), order: Object.fromEntries(Object.entries(source.order ?? {}).map(([id, refs]) => [rename(id), refs])), ...(source.orderedGroups ? { orderedGroups: source.orderedGroups.map(rename) } : {}) }
+      if (sourceSections) sourceSections = { ...sourceSections, sections: sourceSections.sections.map(section => section.kind === 'manual' ? { ...section, id: rename(section.id) } : section) }
+    }
+    const selectedIds = new Set(selected.map(group => group.id))
+    const pristine = target.groups.length === 0 && !targetSections?.sections.some(section => section.kind === 'manual')
+    const existingIds = new Set(target.groups.map(group => group.id))
+    for (const group of selected) {
+      const existing = target.groups.find(candidate => candidate.id === group.id)
+      if (existing && stable(existing) !== stable(group)) throw sidebarFailure('A destination section has the same identifier but different settings', 'SIDEBAR_CONFLICT')
+      if (!existing) { target.groups.push(structuredClone(group)); copied++; added.set(group.id, group.name) }
+    }
+    // A moved session is not in the destination yet, so a destination assignment for it is left over from an earlier move: the source's current section wins
+    const stale = new Set()
+    for (const [ref, group] of Object.entries(source.assignments)) {
+      if (!mapping.has(ref) || !selectedIds.has(group)) continue
+      const mapped = mapping.get(ref)
+      if (Object.hasOwn(target.assignments, mapped) && target.assignments[mapped] !== group) stale.add(mapped)
+      target.assignments[mapped] = group
+    }
+    const kept = id => ref => !stale.has(ref) || target.assignments[ref] === id
+    if (stale.size) target.order = Object.fromEntries(Object.entries(target.order ?? {}).map(([id, refs]) => [id, refs.filter(kept(id))]))
+    const incomingOrder = new Map()
+    for (const group of selected) {
+      const refs = unique([...(Object.hasOwn(source.order, group.id) ? source.order[group.id] : []), ...Object.entries(source.assignments).filter(([, id]) => id === group.id).map(([ref]) => ref)])
+      const members = refs.filter(ref => mapping.has(ref) && source.assignments[ref] === group.id).map(ref => mapping.get(ref))
+      incomingOrder.set(group.id, members)
+      target.order = { ...target.order, [group.id]: unique([...(Object.hasOwn(target.order, group.id) ? target.order[group.id] : []), ...members]) }
+    }
+    const sourceOrder = unique([...(source.orderedGroups ?? []), ...(sourceSections?.sections ?? []).filter(section => section.kind === 'manual').map(section => section.id), ...selected.map(group => group.id)]).filter(id => selectedIds.has(id))
+    target.orderedGroups = unique([...(target.orderedGroups ?? target.groups.filter(group => existingIds.has(group.id)).map(group => group.id)), ...sourceOrder])
+    if (pristine) for (const field of ['pinnedName', 'pinnedAfter']) if (Object.hasOwn(source, field)) target[field] = source[field]
+    const incomingSections = (sourceSections?.sections ?? []).filter(section => section.kind !== 'manual' || selectedIds.has(section.id)).map(section => section.kind === 'manual'
+      ? { ...structuredClone(section), members: [...incomingOrder.get(section.id) ?? []] } : structuredClone(section))
+    if (pristine && sourceSections) targetSections = { ...structuredClone(sourceSections), sections: incomingSections }
+    else if (targetSections) {
+      const sectionIds = new Set(targetSections.sections.map(section => section.id))
+      const template = targetSections.sections.find(section => section.kind === 'sessions')
+      const additions = sourceOrder.filter(id => !sectionIds.has(id)).map(id => incomingSections.find(section => section.id === id) ?? (template ? { ...structuredClone(template), id, kind: 'manual', name: selected.find(group => group.id === id).name, members: incomingOrder.get(id) } : null)).filter(Boolean)
+      const at = targetSections.sections.findIndex(section => section.kind === 'sessions')
+      targetSections.sections.splice(at < 0 ? targetSections.sections.length : at, 0, ...additions)
+      targetSections.sections = targetSections.sections.map(section => section.kind === 'manual' && (incomingOrder.has(section.id) || section.members?.some(ref => stale.has(ref)))
+        ? { ...section, members: unique([...(section.members ?? []).filter(kept(section.id)), ...(incomingOrder.get(section.id) ?? [])]) } : section)
+    }
+    if (targetSections) targetSections.sections = targetSections.sections.map((section, order) => ({ ...section, order }))
+  }
+  if (copied || entries.some(entry => Object.hasOwn(target.assignments, entry.to))) {
+    store.state.customGroupsByScope = { ...groupsByScope, [destination]: target }
+    if (targetSections) store.state.codeSidebarByScope = { ...sectionsByScope, [destination]: targetSections }
+    desired.stores['dframe-store'] = JSON.stringify(store)
+    for (const [key, value] of [['dframe-group-scopes', target], ['dframe-code-sections', targetSections]]) {
+      if (desired.stores[key] !== null && value) desired.stores[key] = JSON.stringify({ ...sectionJson(desired.stores[key]), [destination]: value })
+    }
+  }
+  if (copied || entries.some(entry => Object.hasOwn(target.assignments, entry.to))) {
+    const remaps = Map.groupBy(entries.filter(entry => entry.from !== entry.to), entry => entry.from)
+    for (const field of ['pinnedOrder', 'homeProjectsPinnedOrder', 'navPinnedIds']) if (Array.isArray(store.state[field])) store.state[field] = unique(store.state[field].flatMap(ref => [ref, ...(remaps.get(ref) ?? []).map(entry => entry.to)]))
+    desired.stores['dframe-store'] = JSON.stringify(store)
+  }
+  const plan = sectionPlan(desired, snapshot)
+  // Claude keeps each account's section list on its server and drops local-only sections, with their chats, when it reopens
+  const missing = [...added].filter(([id]) => target.order?.[id]?.length).map(([, name]) => name)
+  return { ...plan, sectionsAdded: copied, missing }
+}
+
+function sidebarMoveEntries(inv) {
+  const entries = [], families = new Map()
+  for (const row of [...inv.move, ...inv.there]) {
+    const target = inv.targets.find(candidate => candidate.id === row.cloudTargetId)
+    const to = target?.record.sessionId ?? row.record.sessionId
+    for (const member of row.members ?? [row]) entries.push({ scope: `${member.account.account}/${member.account.org}`, file: member.file, from: `code:${member.record.sessionId}`, to: `code:${to}` })
+    if (row.taskFamily) families.set(row.taskFamily.key, row.taskFamily)
+  }
+  for (const family of families.values()) for (const id of family.ids) entries.push({ scope: `${family.from.account}/${family.from.org}`, files: family.files, from: `scheduled-task:${id}`, to: `scheduled-task:${id}` })
+  return [...new Map(entries.map(entry => [`${entry.scope}/${entry.from}`, entry])).values()]
+}
+
+const sidebarRetiredEntries = (entries, receipt) => {
+  const retired = retiredFiles(receipt)
+  return entries.filter(entry => (entry.files ?? [entry.file]).every(file => retired.has(file)))
+}
+
+const sidebarPointer = paths => path.join(paths.state, 'sidebar-pending.json')
+const sidebarArtifactName = (receiptFile, id) => `${path.basename(receiptFile)}.${id}.sidebar.json`
+
+async function readSidebarJson(file) {
+  let handle
+  try {
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const detail = await handle.stat()
+    if (!detail.isFile() || detail.size > 64 * 1024 * 1024) throw sidebarFailure('Unsupported sidebar recovery file')
+    return JSON.parse(await handle.readFile('utf8'))
+  } finally { await handle?.close() }
+}
+
+async function readSidebarArtifact(paths, name) {
+  if (typeof name !== 'string' || name !== path.basename(name) || !name.endsWith('.sidebar.json')) throw sidebarFailure('Invalid sidebar recovery path')
+  const stem = name.slice(0, -'.sidebar.json'.length), id = stem.slice(-36)
+  if (!UUID.test(id) || !RECEIPT_FILE.test(stem.slice(0, -37))) throw sidebarFailure('Invalid sidebar recovery path')
+  const tx = await readSidebarJson(path.join(paths.state, name))
+  if (tx?.version !== 1 || !['move', 'undo'].includes(tx.direction) || !['prepared', 'ready', 'applied', 'undone', 'cancelled'].includes(tx.status) ||
+      path.dirname(tx.receiptFile ?? '') !== paths.state || tx.id !== id || sidebarArtifactName(tx.receiptFile, tx.id) !== name || !Array.isArray(tx.entries) || !Array.isArray(tx.fromAccounts) || !tx.toAccount?.account || !tx.toAccount?.org) throw sidebarFailure('Unsupported sidebar recovery record')
+  validateSectionSnapshot(tx.snapshot)
+  validateSectionSnapshot(tx.baseline)
+  if (![tx.toAccount, ...tx.fromAccounts].every(account => UUID.test(account.account) && UUID.test(account.org))) throw sidebarFailure('Invalid sidebar recovery account identity')
+  if (tx.plan) validateSectionPlan(tx.plan)
+  if (tx.writePlan) validateSectionPlan(tx.writePlan)
+  if (tx.undoPlan) validateSectionPlan(tx.undoPlan)
+  const scopes = new Set(tx.fromAccounts.map(source => `${source.account}/${source.org}`))
+  for (const entry of tx.entries) {
+    if (!scopes.has(entry.scope) || typeof entry.from !== 'string' || typeof entry.to !== 'string' || !(entry.files ?? [entry.file]).every(file => typeof file === 'string' && path.dirname(file) === path.join(paths.records, entry.scope) && LOCAL_RECORD.test(path.basename(file, '.json')))) throw sidebarFailure('Invalid sidebar session recovery mapping')
+  }
+  return { ...tx, artifact: name }
+}
+
+async function pendingSidebarTransaction(paths) {
+  let pointer
+  try { pointer = await readSidebarJson(sidebarPointer(paths)) }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error }
+  return readSidebarArtifact(paths, pointer?.artifact)
+}
+
+async function saveSidebarTransaction(paths, tx, pending = false) {
+  const text = jsonText(without(tx, ['artifact']))
+  if (Buffer.byteLength(text) > 64 * 1024 * 1024) throw sidebarFailure('Sidebar recovery record exceeds its supported size')
+  await saveText(path.join(paths.state, tx.artifact), text, undefined, true)
+  if (pending) {
+    const existing = await pendingSidebarTransaction(paths)
+    if (existing && existing.artifact !== tx.artifact) throw sidebarFailure('Finish the pending sidebar operation before another move')
+    await saveJson(sidebarPointer(paths), { artifact: tx.artifact }, 2, true)
+  }
+}
+
+async function clearSidebarTransaction(paths, tx) {
+  const pending = await pendingSidebarTransaction(paths)
+  if (pending?.artifact !== tx.artifact) throw sidebarFailure('Sidebar recovery ownership changed')
+  await unlink(sidebarPointer(paths))
+  await syncPath(paths.state)
+}
+
+async function sidebarRecord(paths, tx) {
+  const archived = path.join(paths.state, 'quarantine', path.basename(tx.receiptFile, '.json'), 'receipt.json')
+  const files = await Promise.all([tx.receiptFile, archived].map(async file => await exists(file) ? file : null))
+  const present = files.filter(Boolean)
+  if (present.length > 1) throw sidebarFailure('Move receipt exists in two locations')
+  return present.length ? { file: present[0], archived: present[0] === archived, receipt: await readReceipt(present[0]) } : null
+}
+
+async function sidebarForReceipt(receipt, file, paths) {
+  const tx = await readSidebarArtifact(paths, receipt.sidebar.artifact)
+  if (tx.receiptFile !== file || !tx.plan || receipt.sidebar.digest !== sha(stable(tx.plan))) throw sidebarFailure('Sidebar recovery does not match the move receipt')
+  return tx
+}
+
+const sidebarScope = account => `${account.account}/${account.org}`
+const missingSectionsFailure = missing => Object.assign(sidebarFailure(`Create ${missing.length === 1 ? 'this section' : 'these sections'} in Claude's Code sidebar first (exact names), then Move again: ${missing.join(', ')}`, 'SIDEBAR_SECTIONS_MISSING'), { missing })
+
+// Reads a copy of the sidebar store so the check runs before Claude is asked to quit; null when no consistent copy can be read
+async function missingSidebarSections(paths, inv, to) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const scratch = await mkdtemp(path.join(os.tmpdir(), 'claude-transplant-sidebar-'))
+    try {
+      await cp(paths.sidebar, path.join(scratch, 'leveldb'), { recursive: true, filter: source => path.basename(source) !== 'LOCK' })
+      const store = await openSidebarStore({ ...paths, sidebar: path.join(scratch, 'leveldb') }, { inspect: () => [] })
+      try { return automaticSectionPlan(await store.snapshot(), inv.fromAccounts.map(sidebarScope), sidebarScope(to), sidebarMoveEntries(inv)).missing }
+      finally { await store.close() }
+    } catch { /* Claude compacted the store mid-copy; retry */ }
+    finally { await rm(scratch, { recursive: true, force: true }) }
+  }
+  return null
+}
+const sidebarWritePlan = (snapshot, cumulative) => {
+  const stores = { ...snapshot.stores }
+  for (const change of cumulative.changes) stores[change.key] = change.after
+  return sectionPlan({ ...snapshot, stores }, snapshot)
+}
+
+async function completeSidebarMove(paths, tx, native, options = {}) {
+  let record = await sidebarRecord(paths, tx)
+  if (!record) {
+    if (!['prepared', 'cancelled'].includes(tx.status) || await exists(`${tx.receiptFile}.journal`)) throw sidebarFailure('The pending move receipt is missing')
+    tx.status = 'cancelled'; await saveSidebarTransaction(paths, tx); await clearSidebarTransaction(paths, tx)
+    return { nothing: true, ok: true, complete: true }
+  }
+  if (record.archived) throw sidebarFailure('The pending sidebar move has already been undone')
+  if (needsRecovery(record.receipt)) {
+    await reconcileFiles(paths, { ...options, receiptFile: tx.receiptFile })
+    record = await sidebarRecord(paths, tx)
+    if (!record || record.archived || needsRecovery(record.receipt)) throw sidebarFailure('Finish record recovery before applying the saved sidebar layout')
+  }
+  const entries = sidebarRetiredEntries(tx.entries, record.receipt)
+  const expected = entries.length ? automaticSectionPlan(tx.snapshot, tx.fromAccounts.map(sidebarScope), sidebarScope(tx.toAccount), entries)
+    : { format: 'claude-transplant-sections-plan', version: 1, origin: SIDEBAR_ORIGIN, changes: [], warnings: [], sectionsAdded: 0 }
+  if (['ready', 'applied'].includes(tx.status) && stable(tx.plan) !== stable(expected)) throw sidebarFailure('The retired sessions changed after the sidebar write was prepared')
+  if (!['ready', 'applied'].includes(tx.status)) {
+    const current = await native.snapshot()
+    if (!current) throw sidebarFailure('The saved sidebar store disappeared')
+    tx.plan = expected
+    tx.writePlan = rebaseSidebarPlan(sidebarWritePlan(tx.baseline, expected), current).plan
+    tx.status = 'ready'
+    await native.preview(tx.writePlan)
+    await saveSidebarTransaction(paths, tx)
+  }
+  const write = rebaseSidebarPlan(tx.writePlan, await native.snapshot(), { recover: true })
+  if (!write.alreadyApplied) {
+    tx.writePlan = write.plan
+    await saveSidebarTransaction(paths, tx)
+    await native.apply(write.plan)
+  }
+  tx.status = 'applied'
+  await saveSidebarTransaction(paths, tx)
+  record.receipt.sidebar = { artifact: tx.artifact, digest: sha(stable(tx.plan)), status: 'applied' }
+  await saveJson(record.file, record.receipt, 2, true)
+  await clearSidebarTransaction(paths, tx)
+  return { file: record.file, receipt: record.receipt, summary: receiptSummary(record.receipt), ok: receiptOkay(record.receipt), complete: !record.receipt.held?.length && !openCloudChecks(record.receipt).length && !record.receipt.localStopped, sectionsPreserved: expected.sectionsAdded ?? 0 }
+}
+
+async function transferWithSidebar(inv, to, paths, report, context = {}, io = {}) {
+  if (!inv.move.length && !inv.there.length) return transfer(inv, to, paths, report, context)
+  const native = await openSidebarStore(paths, { ...io, check: context.check })
+  if (!native) return transfer(inv, to, paths, report, context)
+  try {
+    const current = await native.snapshot()
+    if (!current) return transfer(inv, to, paths, report, context)
+    let tx
+    const entries = sidebarMoveEntries(inv)
+    if (context.existing?.receipt.sidebar) {
+      tx = await sidebarForReceipt(context.existing.receipt, context.existing.file, paths)
+      if (tx.status !== 'applied' || tx.direction !== 'move') throw sidebarFailure('Finish the previous sidebar operation before extending this move')
+      await native.preview(rebaseSidebarPlan(tx.plan, current, { undo: true }).plan)
+      const id = randomUUID()
+      tx = { ...tx, id, artifact: sidebarArtifactName(tx.receiptFile, id), entries: [...new Map([...tx.entries, ...entries].map(entry => [`${entry.scope}/${entry.from}`, entry])).values()], fromAccounts: [...new Map([...tx.fromAccounts, ...inv.fromAccounts].map(source => [sidebarScope(source), source])).values()] }
+    } else {
+      const at = context.at ?? stamp(), receiptFile = path.join(paths.state, `${at}.json`), id = randomUUID()
+      tx = { version: 1, id, direction: 'move', status: 'prepared', receiptFile, artifact: sidebarArtifactName(receiptFile, id), snapshot: current, entries, fromAccounts: inv.fromAccounts, toAccount: accountRef(to) }
+      context = { ...context, at }
+    }
+    if (!entries.length) return transfer(inv, to, paths, report, context)
+    const prospective = automaticSectionPlan(tx.snapshot, tx.fromAccounts.map(sidebarScope), sidebarScope(tx.toAccount), tx.entries)
+    if (prospective.missing.length && !context.existing?.receipt.sidebar) throw missingSectionsFailure(prospective.missing)
+    const preview = sidebarWritePlan(current, prospective)
+    await native.preview(preview)
+    if (!prospective.changes.length && !context.existing?.receipt.sidebar) return transfer(inv, to, paths, report, context)
+    tx = { ...tx, direction: 'move', status: 'prepared', baseline: current, writePlan: undefined }
+    await saveSidebarTransaction(paths, tx, true)
+    const result = await transfer(inv, to, paths, report, { ...context, sidebarReceiptFile: tx.receiptFile })
+    if (result?.receipt && needsRecovery(result.receipt)) return { ...result, ok: false, complete: false, code: 'SIDEBAR_PENDING', reason: 'Finish interrupted record recovery and sidebar preservation before another move' }
+    report('sidebar', 'Preserving sidebar sections', { live: true })
+    const completed = await completeSidebarMove(paths, tx, native, { ...io, check: context.check })
+    return { ...result, ...completed, ok: result?.ok !== false && completed.ok, complete: result?.complete !== false && completed.complete }
+  } finally { await native.close() }
+}
+
+async function previewSidebarUndo(receipt, file, paths, options = {}) {
+  if (!receipt.sidebar || receipt.sidebar.status === 'undone') return
+  const tx = await sidebarForReceipt(receipt, file, paths)
+  const native = await openSidebarStore(paths, { ...options.io, inspect: inspector(paths, options), check: options.check })
+  if (!native) throw sidebarFailure('The sidebar database is missing; no session undo was started')
+  try { await native.preview(rebaseSidebarPlan(tx.plan, await native.snapshot(), { undo: true }).plan) } finally { await native.close() }
+}
+
+async function completeSidebarUndo(paths, tx, native) {
+  const record = await sidebarRecord(paths, tx)
+  if (!record?.archived) throw sidebarFailure('Finish restoring the session records before restoring the sidebar layout')
+  if (!tx.undoPlan) throw sidebarFailure('The sidebar undo write intent is missing')
+  const write = rebaseSidebarPlan(tx.undoPlan, await native.snapshot(), { recover: true })
+  if (!write.alreadyApplied) {
+    tx.undoPlan = write.plan
+    await saveSidebarTransaction(paths, tx)
+    await native.apply(write.plan)
+  }
+  tx.direction = 'undo'; tx.status = 'undone'
+  await saveSidebarTransaction(paths, tx)
+  record.receipt.sidebar.status = 'undone'
+  await saveJson(record.file, record.receipt, 2, true)
+  await clearSidebarTransaction(paths, tx)
+  return { ...record, dest: path.dirname(record.file), ok: true, complete: true }
+}
+
+async function withSidebarUndo(receipt, file, paths, options, work) {
+  const tx = await sidebarForReceipt(receipt, file, paths)
+  const native = await openSidebarStore(paths, { ...options.io, inspect: inspector(paths, options), check: options.check })
+  if (!native) return { receipt, restoreProblems: ['The sidebar database is missing; no session undo was performed'] }
+  try {
+    tx.undoPlan = rebaseSidebarPlan(tx.plan, await native.snapshot(), { undo: true }).plan
+    await native.preview(tx.undoPlan)
+    tx.direction = 'undo'; tx.status = 'prepared'
+    await saveSidebarTransaction(paths, tx, true)
+    const result = await work()
+    if (!result.dest) return result
+    const completed = await completeSidebarUndo(paths, tx, native)
+    return { ...result, ...completed }
+  } finally { await native.close() }
+}
+
+async function finishSidebarOperation(paths, options = {}, context = {}) {
+  const tx = await pendingSidebarTransaction(paths)
+  if (!tx) return { nothing: true, ok: true, complete: true }
+  const io = { ...options.io, inspect: inspector(paths, options), check: context.check }
+  if (tx.direction === 'undo') {
+    const record = await sidebarRecord(paths, tx)
+    if (!record) throw sidebarFailure('The sidebar undo receipt is missing')
+    if (!record.archived) {
+      if (record.receipt.remoteUndoing?.length) throw sidebarFailure('Finish Remote Control restoration under the signed-in account before restarting')
+      const recovered = await reconcileFiles(paths, { ...options, ...context, receiptFile: tx.receiptFile })
+      return recovered?.undo ? { ...recovered.undo, ok: true, complete: true } : { reconciled: recovered, ok: false, complete: false }
+    }
+    const native = await openSidebarStore(paths, io)
+    if (!native) throw sidebarFailure('The sidebar database is missing')
+    try { return await completeSidebarUndo(paths, tx, native) } finally { await native.close() }
+  }
+  const native = await openSidebarStore(paths, io)
+  if (!native) throw sidebarFailure('The sidebar database is missing')
+  try { return await completeSidebarMove(paths, tx, native, { ...options, ...context, inspect: io.inspect }) } finally { await native.close() }
+}
+
+export async function bundleSidebarRuntime(resources, sourceRoot = HERE) {
+  const stage = await mkdtemp(path.join(resources, 'sidebar-runtime-'))
+  const install = async (name, requester, destination, ancestors = new Set()) => {
+    if (isBuiltin(name)) return
+    if (!/^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+$/i.test(name)) throw sidebarFailure('Unsupported sidebar dependency name')
+    let directory = path.dirname(requester.resolve(name)), metadata
+    while (true) {
+      metadata = await readJson(path.join(directory, 'package.json')).catch(() => null)
+      if (metadata?.name === name) break
+      const parent = path.dirname(directory)
+      if (parent === directory) throw sidebarFailure('Cannot locate the sidebar dependency package')
+      directory = parent
+    }
+    if (ancestors.has(directory)) throw sidebarFailure('Unsupported sidebar dependency cycle')
+    const visited = new Set([...ancestors, directory])
+    await cp(directory, destination, { recursive: true, filter: file => !path.relative(directory, file).split(path.sep).some(part => ['node_modules', '.git', 'test', 'tests'].includes(part)) })
+    const resolve = createRequire(path.join(directory, 'package.json'))
+    for (const dependency of Object.keys(metadata.dependencies ?? {})) await install(dependency, resolve, path.join(destination, 'node_modules', dependency), visited)
+  }
+  try {
+    await install('classic-level', createRequire(path.join(sourceRoot, 'package.json')), path.join(stage, 'node_modules/classic-level'))
+    await rm(path.join(resources, 'node_modules'), { recursive: true, force: true })
+    await rename(path.join(stage, 'node_modules'), path.join(resources, 'node_modules'))
+  } finally { await rm(stage, { recursive: true, force: true }) }
+}
+
+export function rebaseSidebarPlan(plan, current, { undo = false, recover = false } = {}) {
+  validateSectionPlan(plan)
+  validateSectionSnapshot(current)
+  if (plan.origin !== current.origin) throw sidebarFailure('Sidebar recovery origin changed')
+  const rows = plan.changes.map(change => {
+    const before = undo ? change.after : change.before, after = undo ? change.before : change.after
+    const actual = current.stores[change.key]
+    if (change.key !== 'dframe-store') return { key: change.key, actual, after, beforeMatches: stable(actual === null ? null : sectionJson(actual)) === stable(before === null ? null : sectionJson(before)), afterMatches: stable(actual === null ? null : sectionJson(actual)) === stable(after === null ? null : sectionJson(after)) }
+    if (actual === null) throw sidebarFailure('The saved sidebar store disappeared')
+    const a = sectionJson(before), b = sectionJson(after), c = sectionJson(actual)
+    const fields = [...new Set([...Object.keys(a.state), ...Object.keys(b.state)])].filter(field => stable(a.state[field]) !== stable(b.state[field]))
+    if (fields.some(field => !SECTION_FIELDS.includes(field))) throw sidebarFailure('Unsupported automatic sidebar field change')
+    const beforeMatches = fields.every(field => stable(c.state[field]) === stable(a.state[field]))
+    const afterMatches = fields.every(field => stable(c.state[field]) === stable(b.state[field]))
+    const desired = structuredClone(c)
+    for (const field of fields) {
+      if (Object.hasOwn(b.state, field)) desired.state[field] = structuredClone(b.state[field])
+      else delete desired.state[field]
+    }
+    return { key: change.key, actual, after: JSON.stringify(desired), beforeMatches, afterMatches }
+  })
+  if (recover && rows.every(row => row.afterMatches)) return { plan: { ...plan, changes: [] }, alreadyApplied: true }
+  if (!rows.every(row => row.beforeMatches)) throw sidebarFailure('An affected sidebar layout changed; no layout was overwritten', 'SIDEBAR_CHANGED')
+  return { plan: { ...plan, changes: rows.filter(row => row.actual !== row.after).map(row => ({ key: row.key, before: row.actual, after: row.after })) }, alreadyApplied: false }
 }
 
 function parse(argv) {
@@ -5199,6 +6188,7 @@ function parse(argv) {
 }
 
 async function main(argv) {
+  if (argv[0] === 'sections') return process.stdout.write(await sectionsCommand(argv.slice(1)))
   const requestedAt = new Date().toISOString()
   const args = parse(argv)
   if (args.help) return process.stdout.write(HELP)
@@ -5211,7 +6201,7 @@ async function main(argv) {
     const prior = plan.receiptFile ? await readReceipt(plan.receiptFile).catch(() => null) : null
     if (args.json) return emit({ plan: true, ...plan, heldCount: heldCount(plan.held), remainingCount: plan.remainingCount ?? plan.selection?.from.reduce((sum, source) => sum + source.files.length, 0) ?? null,
       moved: prior?.sessions.length ?? 0, undoRecovery: Boolean(prior?.undoing), sourceLabels: plan.selection?.from.map(source => source.label) ?? prior?.fromAccounts?.map(source => source.label) ?? [] })
-    const selection = plan.kind === 'undo' ? 'undo' : plan.kind === 'recover' ? 'finish' : plan.resume ? 'finish' : plan.selection ? `${plan.selection.from.map((a) => `--from "${a.account} ${a.org}"`).join(' ')} --to "${plan.selection.to.account} ${plan.selection.to.org}"` : 'restart'
+    const selection = plan.kind === 'undo' ? 'undo' : ['recover', 'sidebar'].includes(plan.kind) ? 'finish' : plan.resume ? 'finish' : plan.selection ? `${plan.selection.from.map((a) => `--from "${a.account} ${a.org}"`).join(' ')} --to "${plan.selection.to.account} ${plan.selection.to.org}"` : 'restart'
     out.write(`  restart     Claude Desktop must close before this operation\n  affected    ${[...new Set(plan.affected.map((row) => row.title))].join(', ') || 'no Code workers'}\n  approve     claude-transplant ${selection} --restart-approved ${plan.token}${args.cloud ? ' --cloud' : ''}\n`)
   }
   const showMove = async (result) => {
@@ -5261,7 +6251,7 @@ async function main(argv) {
     if (!file) return
     out.write(`\n  receipt     ${file}\n  undo        npx claude-transplant undo\n${note ? `  then        ${note}\n` : ''}`)
   }
-  if (args.cmd === 'menubar') return out.write(`${await locked(paths, () => menubar(paths, args.remove, args.snapshot))}\n`)
+  if (args.cmd === 'menubar') return out.on('error', () => {}).write(`${await locked(paths, () => menubar(paths, args.remove, args.snapshot))}\n`)
   if (args.cmd === 'sweep') {
     const result = await sweep(paths, { report: args.json ? reporter(true) : undefined })
     const failed = result.result?.failed ?? result.result?.receipt?.failed ?? result.verification?.failed ?? []
@@ -5403,6 +6393,7 @@ async function main(argv) {
       ''
     ].filter((line) => line !== null).join('\n'))
   }
+  if (args.cmd === 'accounts') await learnDesktopLogin(paths)
   const all = await accounts(paths)
   if (args.cmd === 'accounts') {
     if (args.json) {
@@ -5414,15 +6405,16 @@ async function main(argv) {
       })
       recoveryProblem ??= latest?.corrupt ? { receipt: latest.file, error: 'The move record is unreadable' } : latest?.receipt?.localRecovery?.blocked ? { receipt: latest.file, error: latest.receipt.localRecovery.blocked } : null
       const deferred = await deferredWorkflow(paths, latest).catch(error => {
-        recoveryProblem = { receipt: latest.file, error: error.message }
+        recoveryProblem = { receipt: latest?.file ?? null, error: error.message }
         return null
       })
       const table = deferred ? processTable(paths.claudeApp) : []
       const identity = deferred ? await signedIn(paths, table) : null
       const timeouts = deferred?.mode === 'local' ? await idleTimeouts(paths, table) : new Map()
-      const summary = latest?.receipt ? receiptSummary(latest.receipt) : null
-      const done = summary && !deferred && !recoveryProblem && !needsRecovery(latest.receipt) && finishOkay(latest.receipt) ? latest.receipt.to : null
-      return emit(all.map(({ account, org, email, orgName, label, stats, active, signedIn, identityState, sessions, unreadable, activeAt }) => {
+      const summary = deferred?.mode === 'sidebar' ? receiptSummary(deferred.receipt) : latest?.receipt ? receiptSummary(latest.receipt) : null
+      const done = summary && !deferred && !recoveryProblem && !needsRecovery(latest.receipt) && finishOkay(latest.receipt) ? all.find(row => sameAccount(row, latest.receipt.toAccount ?? {}))?.label ?? latest.receipt.to : null
+      const involved = row => [...(deferred?.sources ?? []), deferred?.receipt.toAccount].some(other => other && sameAccount(other, row))
+      return emit(all.filter(row => !idleStray(row) || involved(row)).map(({ account, org, email, orgName, label, stats, active, signedIn, identityState, sessions, unreadable, activeAt, stray }) => {
         const source = deferred?.sources.find((candidate) => sameAccount(candidate, { account, org }))
         const waiting = source ? deferred.mode === 'local'
           ? waitingSessions({ held: deferred.receipt.held?.filter(held => held.sources.some(member => sameAccount(member, source))), cloudChecks: deferred.receipt.cloudChecks.filter(check => sameAccount(check, source)) })
@@ -5441,6 +6433,7 @@ async function main(argv) {
           active,
           signedIn,
           identityState,
+          stray,
           sessions: sessions.length,
           unreadable: unreadable.length,
           activeAt,
@@ -5454,25 +6447,26 @@ async function main(argv) {
           receiptDone: done,
           receiptDestination: source ? `${deferred.receipt.toAccount.account}/${deferred.receipt.toAccount.org}` : null,
           pendingFailures: source?.failures ?? [],
-          receipt: latest?.file ?? null,
+          receipt: deferred?.mode === 'sidebar' ? deferred.file : latest?.file ?? null,
           recoveryProblem
         }
       }))
     }
-    if (!all.length) return out.write('no accounts found\n')
-    const width = Math.max(...all.map((a) => a.label.length))
-    return out.write(`${all.map((a) => `  ${a.label.padEnd(width)}  ${a.stats}`).join('\n')}\n`)
+    const shown = all.filter((a) => !idleStray(a))
+    if (!shown.length) return out.write('no accounts found\n')
+    const width = Math.max(...shown.map((a) => a.label.length))
+    return out.write(`${shown.map((a) => `  ${a.label.padEnd(width)}  ${a.stats}`).join('\n')}\n`)
   }
   if (args.cmd) throw new Error(`unknown command ${args.cmd}`)
   let from
   let to
   if (args.to) {
     from = args.from.map((sel) => find(all, sel))
-    to = find(all, args.to)
+    to = find(all, args.to, true)
   } else {
     if (!process.stdin.isTTY) throw new Error('no terminal, pass --from and --to')
-    from = await pick('From', all, true)
-    to = (await pick('To', all.filter((a) => !from.includes(a)), false))[0]
+    from = await pick('From', all.filter((a) => !idleStray(a)), true)
+    to = (await pick('To', all.filter((a) => !from.includes(a) && !a.stray), false))[0]
   }
   if (new Set(from.map((account) => `${account.account}/${account.org}`)).size !== from.length) throw new Error('from accounts must be unique')
   if (from.includes(to)) throw new Error('to must differ from from')
@@ -5485,7 +6479,7 @@ async function main(argv) {
   const deferred = await deferredWorkflow(paths)
   if (deferred) {
     const labels = deferred.sources.map((source) => source.label).join(', ')
-    report('pending', `${deferred.mode === 'undo' ? 'Undo' : deferred.mode === 'local' ? 'Held sessions' : 'Cloud checks'} | ${labels}`)
+    report('pending', `${deferred.mode === 'undo' ? 'Undo' : deferred.mode === 'local' ? 'Held sessions' : deferred.mode === 'sidebar' ? 'Sidebar sections' : 'Cloud checks'} | ${labels}`)
     process.exitCode = 1
     return args.json
       ? emit({ done: true, ok: false, complete: false, pendingCloud: deferred.mode === 'cloud' ? deferred.sources.length : 0, pendingUndo: deferred.mode === 'undo' ? deferred.sources.map((source) => source.label) : [], pendingLabels: deferred.sources.map((source) => source.label), reason: 'Finish or undo the pending move before starting another' })
